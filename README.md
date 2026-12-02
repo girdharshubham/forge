@@ -2,7 +2,7 @@
 
 Forge is a Claude Code mod. It draws a status board in a pane beside the chat.
 
-![The Forge pane with sample data from /forge-demo](docs/forge.png)
+![The Forge pane with sample data from /forge demo](docs/forge.png)
 
 - A pixel art banner: a starry night with a duck that holds a lightsaber, the word FORGE and a crescent moon. By day the sky turns blue, with a sun and clouds.
 - A summary line: review requests, running subagents, failing CI and your next meeting.
@@ -32,7 +32,7 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 
 ## Requirements
 
-- The GitHub CLI, `gh`, signed in. Forge only reads from GitHub.
+- The GitHub CLI, `gh`, signed in, while the GitHub option is on. Forge only reads from GitHub.
 - The Google Calendar connector, for the schedule. Without it the schedule says so and the rest of the board works.
 - The fullscreen renderer, so the pane docks beside the transcript: run `/tui fullscreen` and start Claude Code again.
 
@@ -42,6 +42,7 @@ Set these when you install, or later in the config menu.
 
 | Option | What it sets | Default |
 | --- | --- | --- |
+| GitHub | `on` shows your GitHub work: review requests, PRs, CI, assigned issues and merges. `off` runs no `gh` command and leaves the GitHub section, Assigned to you, and the review and CI counts out of the pane. | `on` |
 | GitHub orgs | Comma-separated orgs or users to search. Empty searches all of GitHub. | empty |
 | Time zone | The IANA time zone for the schedule and the banner, such as `Europe/Berlin`. Empty uses this computer's time zone. | empty |
 | Time zone label | The short name shown next to times, such as `CET`. Empty uses this computer's short name, or the time zone when you set one. | empty |
@@ -57,12 +58,21 @@ Apache-2.0. See `LICENSE`.
 
 ## Use
 
-- `/forge` opens the pane.
-- `/forge-refresh` refreshes the board now.
-- `/forge-demo` fills the pane with sample data, for screenshots and demos. Nothing real is read or shown while it is on. Run it again to go back.
-- In the pane, `r` refreshes and `g` hides or shows the GitHub section.
-- Click the duck, or press `d`, and it shows you some lightsaber-fu.
-- `/forge init`, `/forge-capture`, `/forge check`, `/forge review` and `/forge revert` work on the project's knowledge. See [Knowledge](#knowledge).
+Every command is `/forge` followed by a word. `/forge help` lists them, and so does any word Forge does not know.
+
+| Command | What it does |
+| --- | --- |
+| `/forge` | Opens the pane. |
+| `/forge help` | Lists the commands. |
+| `/forge refresh` | Refreshes the board now. |
+| `/forge demo` | Fills the pane with sample data, for screenshots and demos. Nothing real is read or shown while it is on. Run it again to go back. |
+| `/forge init` | Sets up `knowledge/` in the project, or rebuilds its index. See [Knowledge](#knowledge). |
+| `/forge capture` | Captures knowledge from this conversation now. |
+| `/forge check` | Checks `knowledge/` and shows how often entries reached the conversation. |
+| `/forge review [commit]` | Lists the captures since your last review, or shows one. |
+| `/forge revert <commit>` | Undoes a capture. |
+
+In the pane, `r` refreshes, `g` hides or shows the GitHub section, and `k` captures knowledge now. Click the duck, or press `d`, and it shows you some lightsaber-fu.
 
 ## Knowledge
 
@@ -105,7 +115,7 @@ You work as usual. Forge does the following by itself:
 - **Before each compaction, `/clear`, resume, branch or rewind**, Forge captures the conversation since the last capture into the entries. The compaction waits for it. Every new or changed fact needs a quote from the conversation that shows it, and Forge drops a fact without one, so nothing inferred or invented gets in. A fact is removed only with a quote that shows it no longer holds.
 - **When you quit**, the stretch since the last capture is recorded and captured at the next start.
 
-The pane's Knowledge section shows the entry count per type, the last capture and what it changed, anything not captured yet, and how often entries reached the conversation. Press `k`, or run `/forge-capture`, to capture now, for example when you finish a piece of work.
+The pane's Knowledge section shows the entry count per type, the last capture and what it changed, anything not captured yet, and how often entries reached the conversation. Press `k`, or run `/forge capture`, to capture now, for example when you finish a piece of work.
 
 ### Review what Forge wrote
 
@@ -118,7 +128,7 @@ Once a day, or after a long session:
 
 ### When something goes wrong
 
-- **A capture fails**: Forge retries 3 times, with a line in the transcript each time, then asks you whether to retry or to compact now and capture later. "Later" leaves a "Not captured" line in the pane until `/forge-capture` or `k` captures it.
+- **A capture fails**: Forge retries 3 times, with a line in the transcript each time, then asks you whether to retry or to compact now and capture later. "Later" leaves a "Not captured" line in the pane until `/forge capture` or `k` captures it.
 - **A fact is wrong**: revert the capture with `/forge revert`, or fix the entry by hand.
 - **Two entries describe one thing**: `/forge check` names them. Merge them by hand, put the other name in `aliases`, and run `/forge init`.
 

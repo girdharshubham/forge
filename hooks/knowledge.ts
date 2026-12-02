@@ -378,7 +378,7 @@ export function checkReport(entries: readonly Entry[], index: string): string[] 
 // The rules for entries, for whoever writes one by hand.
 export const README = `# Knowledge
 
-What is known about this project's world, one Markdown file per thing. Forge adds to it before each compaction and on /forge-capture. You can edit it by hand.
+What is known about this project's world, one Markdown file per thing. Forge adds to it before each compaction and on /forge capture. You can edit it by hand.
 
 ## Folders
 
@@ -892,7 +892,7 @@ export async function captureWithRetries($: Api, conversation: string, where: st
     if (!canAsk) return { outcome: 'pending', notes: [] }
     // No one to ask (a -p run) or a dismissed question means the compaction goes ahead.
     const answer = await $.ui
-      .ask(`Forge could not capture knowledge ${where} after ${ATTEMPTS} attempts. Retry, or go ahead and capture this stretch later with /forge-capture?`, [RETRY, LATER])
+      .ask(`Forge could not capture knowledge ${where} after ${ATTEMPTS} attempts. Retry, or go ahead and capture this stretch later with /forge capture?`, [RETRY, LATER])
       .catch(() => LATER)
     if (answer !== RETRY) return { outcome: 'pending', notes: [] }
   }
@@ -982,7 +982,6 @@ export async function capturePending($: Api): Promise<string[]> {
 export async function startKnowledge($: Api, timeZone: string): Promise<void> {
   zone = timeZone
   attached.clear()
-  await $.command.register({ name: 'forge-capture', description: 'Capture knowledge from this conversation into knowledge/ now' })
   if (!(await hasFolder($))) return
   await setMark($).catch(() => undefined)
   await refreshStatus($)
@@ -1067,7 +1066,7 @@ export async function endKnowledge($: Api): Promise<void> {
   if (turnsSinceCapture > 0 && (await hasFolder($))) await pend($, 'session ended').catch(() => undefined)
 }
 
-/** A capture now, of pending stretches and then this conversation: /forge-capture and the pane's button. */
+/** A capture now, of pending stretches and then this conversation: /forge capture and the pane's button. */
 export async function captureNow($: Api): Promise<string> {
   if (!(await hasFolder($))) return 'Forge: this project has no knowledge/ folder. Run /forge init first.'
   const fromPending = await capturePending($)
@@ -1075,12 +1074,11 @@ export async function captureNow($: Api): Promise<string> {
   const { outcome, notes } = await captureWithRetries($, messagesText(rows), 'on request', false)
   if (outcome === 'captured') await setMark($)
   const lines = [...fromPending, ...notes]
-  if (outcome === 'pending') return `Forge: the capture failed ${ATTEMPTS} times. Nothing in this conversation is lost; run /forge-capture again.`
+  if (outcome === 'pending') return `Forge: the capture failed ${ATTEMPTS} times. Nothing in this conversation is lost; run /forge capture again.`
 
   return lines.length === 0 ? 'Forge: captured. Nothing changed.' : `Forge: captured.\n${lines.map(l => `- ${l}`).join('\n')}`
 }
 
-export const onCaptureCommand: Hook<'command.run'> = async $ => ({ text: await captureNow($) })
 
 // ---------------------------------------------------------------- attaching entries
 
@@ -1285,6 +1283,7 @@ export async function knowledgeCommand($: Api, args: string): Promise<string | n
   if (word === 'check') return checkKnowledge($)
   if (word === 'review') return reviewKnowledge($, rest.trim())
   if (word === 'revert') return revertKnowledge($, rest.trim())
+  if (word === 'capture') return captureNow($)
 
   return null
 }

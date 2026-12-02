@@ -1,6 +1,6 @@
 {
   "name": "forge",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A status board in a pane beside the chat: this session's subagents, today's schedule, and your GitHub work",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -9,6 +9,16 @@
       "title": "GitHub orgs",
       "description": "Comma-separated GitHub orgs or users to search for your PRs, reviews and issues. Empty searches all of GitHub.",
       "default": ""
+    },
+    "github": {
+      "type": "string",
+      "title": "GitHub",
+      "description": "on shows your GitHub work in the pane. off runs no gh command and leaves GitHub out of the pane.",
+      "default": "on",
+      "options": [
+        "on",
+        "off"
+      ]
     },
     "timeZone": {
       "type": "string",

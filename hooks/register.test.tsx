@@ -87,7 +87,7 @@ test('a refresh fills the board from gh and the calendar, and shows no other ses
   })
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.command.run({ command: 'forge-refresh', args: '' } as never)
+  await $.command.run({ command: 'forge', args: 'refresh' } as never)
   await new Promise(r => setTimeout(r, 50))
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -219,7 +219,7 @@ test('PR health, alerts and the GitHub toggle', async ($, on) => {
   expect(alerts.length).toBe(0)
 
   failing = true
-  await $.command.run({ command: 'forge-refresh', args: '' } as never)
+  await $.command.run({ command: 'forge', args: 'refresh' } as never)
   await new Promise(r => setTimeout(r, 50))
   expect(alerts.some(a => a.startsWith('CI failed: app#17036'))).toBe(true)
 
@@ -333,7 +333,7 @@ test('demo mode shows sample data and goes back', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await new Promise(r => setTimeout(r, 50))
 
-  await $.command.run({ command: 'forge-demo', args: '' } as never)
+  await $.command.run({ command: 'forge', args: 'demo' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /Review the release notes/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /Pairing on the deploy script/ })).toBeTruthy()
@@ -342,7 +342,7 @@ test('demo mode shows sample data and goes back', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /10:20 UTC/ })).toBeTruthy()
   await ui.unmount()
 
-  await $.command.run({ command: 'forge-demo', args: '' } as never)
+  await $.command.run({ command: 'forge', args: 'demo' } as never)
   const back = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await back.find({ type: 'Text', text: /Review the release notes/ })).toBeFalsy()
   await back.unmount()
@@ -373,7 +373,7 @@ test('a calendar read that ends during the demo leaves the demo alone', async ($
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   // Turn the demo on while the calendar read is still under way.
   await started
-  await $.command.run({ command: 'forge-demo', args: '' } as never)
+  await $.command.run({ command: 'forge', args: 'demo' } as never)
   await new Promise(r => setTimeout(r, 200))
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -411,4 +411,66 @@ test('a click on the duck or the Saber-fu button starts the routine', async ($, 
   // The routine asks for its own timer.
   expect(steps).toBe(before + 1)
   await ui.unmount()
+})
+
+test('/forge help lists the subcommands, and an unknown one says so', async ($, on) => {
+  const registered: { name: string; argumentHint?: string }[] = []
+  on('command.register', (_, e) => {
+    registered.push(e)
+
+    return { value: { command: e.name } }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('clock.every', () => ({ deny: 'no timers in the test' }))
+  on('clock.now', () => ({ value: NOW }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'offline', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('store.get', () => ({ value: undefined }))
+  on('store.set', () => ({ value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect(registered.map(r => r.name)).toEqual(['forge'])
+  expect(registered[0]?.argumentHint).toBe('[help|refresh|demo|init|capture|check|review|revert]')
+  const help = (await $.command.run({ command: 'forge', args: 'help' } as never)) as { text: string }
+  for (const word of ['refresh', 'demo', 'init', 'capture', 'check', 'review [commit]', 'revert <commit>']) expect(help.text).toContain(`/forge ${word}`)
+  const unknown = (await $.command.run({ command: 'forge', args: 'frobnicate now' } as never)) as { text: string }
+  expect(unknown.text).toContain('Forge: there is no /forge frobnicate.')
+  expect(unknown.text).toContain('/forge capture')
+  // The refresh that session start began finishes before the test ends.
+  await new Promise<void>(r => (globalThis as unknown as { setTimeout: (f: () => void, n: number) => void }).setTimeout(r, 50))
+})
+
+test('with GitHub off, no gh command runs and the pane leaves GitHub out', { options: { github: 'off' } }, async ($, on) => {
+  const commands: string[] = []
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('clock.every', () => ({ deny: 'no timers in the test' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('clock.now', () => ({ value: NOW }))
+  on('store.get', () => ({ value: undefined }))
+  on('store.set', () => ({ value: undefined }))
+  on('process.run', (_, e) => {
+    commands.push(e.argv.join(' '))
+
+    return { value: { exitCode: 0, stdout: '[]', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('tool.list', () => ({ value: [] }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'forge', args: 'refresh' } as never)
+  await new Promise<void>(r => (globalThis as unknown as { setTimeout: (f: () => void, n: number) => void }).setTimeout(r, 50))
+
+  expect(commands.some(c => c.startsWith('gh '))).toBe(false)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /working/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /reviews/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /CI failing/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /GITHUB/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /ASSIGNED TO YOU/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /Hide GitHub/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /SUBAGENTS/ })).toBeTruthy()
+    await ui.unmount()
+  }
 })

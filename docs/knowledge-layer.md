@@ -1,6 +1,6 @@
 # Knowledge layer
 
-Status: built and released in Forge 0.3.0 (the first slice), 0.4.0 (scale, git history and `/forge check`) and 0.5.0 (entries attached to messages and tool output, grounded captures, review and revert). In evaluation on a real project.
+Status: built and released in Forge 0.3.0 (the first slice), 0.4.0 (scale, git history and `/forge check`) and 0.5.0 (entries attached to messages and tool output, grounded captures, review and revert). Since 0.6.0 every command is a `/forge` subcommand. In evaluation on a real project.
 
 ## Problem
 
@@ -14,7 +14,7 @@ The facts that matter belong to the project, not the session: a client's systems
 
 - Each project keeps its knowledge in a `knowledge/` folder inside the project. `/forge init` creates it.
 - The knowledge layer is the source of truth for facts about the project's world. Claude's notes in `memory/` stay as they are. Moving them into the layer is a separate, one-time job.
-- Knowledge is captured automatically before each compaction and before `/clear`, resume, branch or rewind, and on demand with `/forge-capture`. What is left at session end is recorded as pending and captured by the next session.
+- Knowledge is captured automatically before each compaction and before `/clear`, resume, branch or rewind, and on demand with `/forge capture`. What is left at session end is recorded as pending and captured by the next session.
 - Accuracy comes before speed. A compaction never runs until the capture of what it will summarise has finished.
 - A failed capture is never silent: Forge says so, retries, and asks you before any compaction goes ahead without it.
 - Forge holds only code, templates and generic docs. No client data goes into the Forge repo.
@@ -90,7 +90,7 @@ Capture points:
 | A `precompute` compaction, or a subagent's | `session.compact` with `trigger: precompute`, or with an `agentId` | Passes it through. The compaction that installs a precomputed summary still raises `session.compact` with its own trigger, so it is captured there |
 | `/clear`, resume, branch or rewind | `session.load`, before the swap | Captures first. `/clear` drops the context without any summary. `/btw` raises the same event, so a side question also waits for a capture when there is new conversation |
 | Session end | `session.end` | Records the stretch since the last capture as pending. The next session in the project captures it in the background |
-| On demand | `/forge-capture` | Captures pending stretches, then the conversation since the last capture |
+| On demand | `/forge capture` | Captures pending stretches, then the conversation since the last capture |
 
 Session end cannot capture: one wall-clock bound of 1.5 seconds covers every `session.end` hook and its `$` calls, so no model call finishes there.
 
@@ -109,7 +109,7 @@ Failure handling:
 
 1. The compaction waits while the capture runs. There is no time limit on a capture that is still working.
 2. If a capture fails, Forge retries automatically, up to 3 attempts, and shows a notice for each one.
-3. If all 3 fail, Forge holds the compaction and asks you: retry again, or let it go ahead and capture that stretch later from the transcript with `/forge-capture`. The context may be full at this point, so Forge never blocks without asking. Where there is no one to ask (a `-p` run) or you dismiss the question, the compaction goes ahead.
+3. If all 3 fail, Forge holds the compaction and asks you: retry again, or let it go ahead and capture that stretch later from the transcript with `/forge capture`. The context may be full at this point, so Forge never blocks without asking. Where there is no one to ask (a `-p` run) or you dismiss the question, the compaction goes ahead.
 4. A stretch that was compacted without a capture is recorded as pending, and the Forge pane shows it until it is captured. Pending stretches are byte ranges of the session's transcript, kept in `knowledge/.pending.json`, which `/forge init` adds to `knowledge/.gitignore`.
 5. A capture hook that throws or overruns its budget lets the compaction go ahead and records the stretch as pending.
 
@@ -152,7 +152,7 @@ In a project with a `knowledge/` folder, the Forge pane has a `KNOWLEDGE` sectio
 - the time of the last capture and what it changed, up to 3 lines;
 - each stretch not captured, with why and when, and whether its transcript could not be read;
 - what a capture is doing, or that it failed;
-- a "Capture now" button (hotkey `k`), which does what `/forge-capture` does.
+- a "Capture now" button (hotkey `k`), which does what `/forge capture` does.
 
 The section is hidden in demo mode, so no real entry shows in a screenshot.
 
@@ -170,7 +170,7 @@ The section is hidden in demo mode, so no real entry shows in a screenshot.
 
 1. `/forge init`: creates the folder layout and an empty `INDEX.md`.
 2. Index loading at session start and after compaction.
-3. `/forge-capture`, the capture points above, and the failure handling.
+3. `/forge capture`, the capture points above, and the failure handling.
 4. A trial on one real project, seeded by hand with a few entries per type.
 
 ## Done when

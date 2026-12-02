@@ -7,7 +7,6 @@ import {
   captureNow,
   endKnowledge,
   knowledgeCommand,
-  onCaptureCommand,
   onCompact,
   onCompactFailed,
   onLoad,
@@ -32,6 +31,8 @@ const FRAME_MS = 3000
 // Set from the plugin's options in register: the GitHub orgs to search (none
 // searches everywhere), the time zone and its label, and short repo names.
 let ORGS: string[] = []
+// Off: Forge runs no gh command and leaves GitHub out of the pane.
+let GITHUB = true
 let TZ = 'UTC'
 let TZ_LABEL = 'UTC'
 let ALIASES = new Map<string, string>()
@@ -445,14 +446,16 @@ async function refresh($: Api): Promise<void> {
         return fallback
       })
     const prFields = 'repository,number,title,url,isDraft,updatedAt'
+    // With GitHub off, every GitHub list is empty and no gh command runs.
+    const fromGithub = <T,>(read: () => Promise<T>, empty: T): Promise<T> => (GITHUB ? guard(read(), empty) : Promise.resolve(empty))
 
     const [reviews, mine, assignedPrs, issues, closed, merged] = await Promise.all([
-      guard(gh($, 'prs', ['--state', 'open', '--review-requested=@me'], prFields), []),
-      guard(myPrs($), []),
-      guard(gh($, 'prs', ['--state', 'open', '--assignee=@me'], prFields), []),
-      guard(gh($, 'issues', ['--state', 'open', '--assignee=@me'], 'repository,number,title,url,updatedAt'), []),
-      guard(gh($, 'issues', ['--state', 'closed', '--assignee=@me', `--closed=>=${addDays(today, -3)}`], 'repository,number,title,url,closedAt'), []),
-      guard(gh($, 'prs', ['--author=@me', `--merged-at=>=${since}`], 'repository,number,title,url,closedAt'), []),
+      fromGithub(() => gh($, 'prs', ['--state', 'open', '--review-requested=@me'], prFields), []),
+      fromGithub(() => myPrs($), []),
+      fromGithub(() => gh($, 'prs', ['--state', 'open', '--assignee=@me'], prFields), []),
+      fromGithub(() => gh($, 'issues', ['--state', 'open', '--assignee=@me'], 'repository,number,title,url,updatedAt'), []),
+      fromGithub(() => gh($, 'issues', ['--state', 'closed', '--assignee=@me', `--closed=>=${addDays(today, -3)}`], 'repository,number,title,url,closedAt'), []),
+      fromGithub(() => gh($, 'prs', ['--author=@me', `--merged-at=>=${since}`], 'repository,number,title,url,closedAt'), []),
     ])
 
     // GitHub.
@@ -950,7 +953,7 @@ function demoBoard(now: number): Board {
 
   return {
     updated: `${WEEKDAYS[at.getUTCDay()]} ${at.getUTCDate()} ${MONTHS[at.getUTCMonth()]}, ${at.toISOString().slice(11, 16)} ${TZ_LABEL}`,
-    changed: 'Sample data for screenshots. Run /forge-demo again to go back.',
+    changed: 'Sample data for screenshots. Run /forge demo again to go back.',
     errors: [],
     agents: [],
     today: {
@@ -1031,8 +1034,50 @@ const splitList = (value: unknown) =>
     .map(x => x.trim())
     .filter(x => x !== '')
 
+// /forge help.
+const HELP = [
+  'Forge commands:',
+  '  /forge                  open the pane',
+  '  /forge help             this list',
+  '  /forge refresh          refresh the board now',
+  '  /forge demo             sample data, for screenshots; run it again to go back',
+  '  /forge init             set up knowledge/ in this project, or rebuild its index',
+  '  /forge capture          capture knowledge from this conversation now',
+  '  /forge check            check knowledge/ and show how often entries reached the conversation',
+  '  /forge review [commit]  list the captures since your last review, or show one',
+  '  /forge revert <commit>  undo a capture',
+].join('\n')
+
+// /forge demo: sample data on, or back to your own.
+async function toggleDemo($: Api, columns: number | undefined): Promise<string> {
+  if (!isDemo) {
+    realBoard = await read($, board)
+    realSubagents = await read($, subagents)
+    isDemo = true
+    realZone = { zone: TZ, label: TZ_LABEL }
+    TZ = 'UTC'
+    TZ_LABEL = 'UTC'
+    await update($, board, () => demoBoard(DEMO_NOW))
+    await update($, subagents, () => DEMO_SUBAGENTS)
+    await openPane($, columns)
+
+    return 'Forge shows sample data. Run /forge demo again to go back.'
+  }
+  isDemo = false
+  TZ = realZone.zone
+  TZ_LABEL = realZone.label
+  if (realBoard) await update($, board, () => realBoard as Board)
+  await update($, subagents, () => realSubagents ?? [])
+  lastSubagents = ''
+  void pollSubagents($).catch(() => undefined)
+  void refresh($)
+
+  return 'Forge shows your data again.'
+}
+
 export const register: Register = (on, options) => {
   ORGS = splitList(options.githubOrgs)
+  GITHUB = String(options.github ?? 'on') !== 'off'
   // An empty time zone or label is filled from this computer at session start.
   const zoneOption = String(options.timeZone ?? '').trim()
   const labelOption = String(options.timeZoneLabel ?? '').trim()
@@ -1052,9 +1097,11 @@ export const register: Register = (on, options) => {
       // The computer's short name fits only its own zone.
       if (labelOption === '') TZ_LABEL = zoneOption === '' && computer.label !== '' ? computer.label : TZ
     }
-    await $.command.register({ name: 'forge', description: 'Open the Forge status board; /forge init, check, review or revert work on knowledge/' })
-    await $.command.register({ name: 'forge-refresh', description: 'Refresh the Forge status board now' })
-    await $.command.register({ name: 'forge-demo', description: 'Show Forge with sample data, for screenshots; run again to go back' })
+    await $.command.register({
+      name: 'forge',
+      description: 'Open the Forge status board; /forge help lists the subcommands',
+      argumentHint: '[help|refresh|demo|init|capture|check|review|revert]',
+    })
     $.clock.every(EVERY_MS, () => void refresh($))
     $.clock.every(SUBAGENTS_MS, () => {
       void pollSubagents($).catch(() => undefined)
@@ -1098,45 +1145,25 @@ export const register: Register = (on, options) => {
     return ended
   })
 
+  // One command, /forge <subcommand>: no word opens the pane, an unknown one lists them.
   on('command.run', { command: 'forge' }, async ($, e) => {
+    const columns = e.presentation?.columns ? share(e.presentation.columns) : undefined
+    const word = e.args.trim().split(/\s+/)[0] ?? ''
+    if (word === '') {
+      await openPane($, columns)
+      return { text: 'Forge is open.' }
+    }
+    if (word === 'help') return { text: HELP }
+    if (word === 'refresh') {
+      void refresh($)
+      await openPane($, columns)
+      return { text: 'Forge is refreshing.' }
+    }
+    if (word === 'demo') return { text: await toggleDemo($, columns) }
     const answer = await knowledgeCommand($, e.args)
     if (answer !== null) return { text: answer }
-    await openPane($, e.presentation?.columns ? share(e.presentation.columns) : undefined)
 
-    return { text: 'Forge is open.' }
-  })
-
-  on('command.run', { command: 'forge-refresh' }, async ($, e) => {
-    void refresh($)
-    await openPane($, e.presentation?.columns ? share(e.presentation.columns) : undefined)
-
-    return { text: 'Forge is refreshing.' }
-  })
-
-  on('command.run', { command: 'forge-demo' }, async ($, e) => {
-    if (!isDemo) {
-      realBoard = await read($, board)
-      realSubagents = await read($, subagents)
-      isDemo = true
-      realZone = { zone: TZ, label: TZ_LABEL }
-      TZ = 'UTC'
-      TZ_LABEL = 'UTC'
-      await update($, board, () => demoBoard(DEMO_NOW))
-      await update($, subagents, () => DEMO_SUBAGENTS)
-      await openPane($, e.presentation?.columns ? share(e.presentation.columns) : undefined)
-
-      return { text: 'Forge shows sample data. Run /forge-demo again to go back.' }
-    }
-    isDemo = false
-    TZ = realZone.zone
-    TZ_LABEL = realZone.label
-    if (realBoard) await update($, board, () => realBoard as Board)
-    await update($, subagents, () => realSubagents ?? [])
-    lastSubagents = ''
-    void pollSubagents($).catch(() => undefined)
-    void refresh($)
-
-    return { text: 'Forge shows your data again.' }
+    return { text: `Forge: there is no /forge ${word}.\n${HELP}` }
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -1275,7 +1302,9 @@ export const register: Register = (on, options) => {
     const ciColor: Record<Ci, string> = { pass: GREEN, fail: RED, running: AMBER, none: FAINT }
     const reviewColor = (r?: string) => (r === 'approved' ? GREEN : r === 'changes requested' ? RED : AMBER)
     const dot = (p: Pr) => <Text color={ciColor[p.ci ?? 'none']}>● </Text>
-    const summaryLead = `${b.reviews.length} reviews  ${working} working  ${failing} CI failing  next: `.length
+    // Demo mode shows the full board, so a screenshot shows every section.
+    const showGithub = GITHUB || isDemo
+    const summaryLead = (showGithub ? `${b.reviews.length} reviews  ${working} working  ${failing} CI failing  next: ` : `${working} working  next: `).length
     const drafts = b.prs.filter(p => p.isDraft)
     const mergedRepos = byRepo(b.merged).map(([repo, list]) => `${repo} ${list.length}`)
 
@@ -1295,11 +1324,11 @@ export const register: Register = (on, options) => {
           ),
         )}
         <Text wrap="truncate-end">
-          <Text color={YELLOW} bold>{`${b.reviews.length} reviews`}</Text>
-          <Text color={FAINT}>{'  '}</Text>
+          {showGithub && <Text color={YELLOW} bold>{`${b.reviews.length} reviews`}</Text>}
+          {showGithub && <Text color={FAINT}>{'  '}</Text>}
           <Text color={working > 0 ? GREEN : FAINT} bold={working > 0}>{`${working} working`}</Text>
-          <Text color={FAINT}>{'  '}</Text>
-          <Text color={failing > 0 ? RED : FAINT} bold={failing > 0}>{`${failing} CI failing`}</Text>
+          {showGithub && <Text color={FAINT}>{'  '}</Text>}
+          {showGithub && <Text color={failing > 0 ? RED : FAINT} bold={failing > 0}>{`${failing} CI failing`}</Text>}
           <Text color={FAINT}>{'  next: '}</Text>
           <Text color={CYAN}>
             {nextMeeting
@@ -1311,10 +1340,12 @@ export const register: Register = (on, options) => {
           <Button key="refresh" hotkey="r" plain onPress={() => refresh($)}>
             <Text color={CYAN}>Refresh</Text>
           </Button>
-          <Text>{'   '}</Text>
-          <Button key="github" hotkey="g" plain onPress={() => update($, githubHidden, v => !v)}>
-            <Text color={CYAN}>{isGithubHidden ? 'Show GitHub' : 'Hide GitHub'}</Text>
-          </Button>
+          {showGithub && <Text>{'   '}</Text>}
+          {showGithub && (
+            <Button key="github" hotkey="g" plain onPress={() => update($, githubHidden, v => !v)}>
+              <Text color={CYAN}>{isGithubHidden ? 'Show GitHub' : 'Hide GitHub'}</Text>
+            </Button>
+          )}
           <Text>{'   '}</Text>
           <Button key="saber" hotkey="d" plain onPress={() => saberFu($)}>
             <Text color={GREEN}>Saber-fu</Text>
@@ -1338,7 +1369,7 @@ export const register: Register = (on, options) => {
             {header(`KNOWLEDGE (${known.entries} ${known.entries === 1 ? 'entry' : 'entries'})`)}
             {known.entries === 0 && (
               <Text color={FAINT} wrap="truncate-end">
-                {fit('No entries yet. A capture adds them before each compaction, or run /forge-capture.', room)}
+                {fit('No entries yet. A capture adds them before each compaction, or run /forge capture.', room)}
               </Text>
             )}
             {known.byType.length > 0 && (
@@ -1411,81 +1442,87 @@ export const register: Register = (on, options) => {
         {b.today && meetings.length === 0 && <Text color={FAINT}>No meetings today.</Text>}
         {b.today && meetings.length > 0 && schedule}
 
-        {header('ASSIGNED TO YOU')}
-        {b.tasks.length === 0 && <Text color={FAINT}>Nothing assigned.</Text>}
-        {b.tasks.map(t => (
-          <Text wrap="truncate-end">
-            <Text color={t.isDone ? GREEN : YELLOW} bold>
-              {t.isDone ? '[x] ' : '[ ] '}
-            </Text>
-            {link(t.ref)}
-            <Text color={t.isDone ? FAINT : WHITE}>{` ${fit(t.title, room - 4 - t.ref.text.length - 1 - (t.source.length + 3))}`}</Text>
-            <Text color={FAINT}>{` (${t.source})`}</Text>
-          </Text>
-        ))}
-
-        {header('GITHUB')}
-        {isGithubHidden && <Text color={FAINT}>Hidden. Press g or click Show GitHub.</Text>}
-        {!isGithubHidden && sub(`Review requested from you (${b.reviews.length})`)}
-        {!isGithubHidden && byRepo(b.reviews).map(([repo, prsOf]) => (
-          <Text wrap="truncate-end">
-            <Text color={WHITE}>{`  • ${repo}: `}</Text>
-            {list(
-              `  • ${repo}: `.length,
-              prsOf.map(p => ({
-                len: p.ref.text.length + (p.isDraft ? 6 : 0),
-                nodes: [link(p.ref), ...(p.isDraft ? [<Text color={FAINT}> draft</Text>] : [])],
-              })),
-            )}
-          </Text>
-        ))}
-        {!isGithubHidden && sub(`Your open PRs (${b.prs.length}, ${drafts.length} draft)`)}
-        {!isGithubHidden &&
-          ready.map(p => (
+        {/* Both sections come from GitHub, so the option hides them. */}
+        {showGithub && (
+          <Box flexDirection="column">
+          {header('ASSIGNED TO YOU')}
+          {b.tasks.length === 0 && <Text color={FAINT}>Nothing assigned.</Text>}
+          {b.tasks.map(t => (
             <Text wrap="truncate-end">
-              <Text color={FAINT}>{'  • '}</Text>
-              {dot(p)}
-              {link(p.ref, GREEN)}
-              {p.review ? <Text color={reviewColor(p.review)}>{` ${p.review}`}</Text> : <Text></Text>}
-              <Text color={WHITE}>
-                {` ${fit(p.title, room - 6 - p.ref.text.length - (p.review ? p.review.length + 1 : 0) - 1)}`}
+              <Text color={t.isDone ? GREEN : YELLOW} bold>
+                {t.isDone ? '[x] ' : '[ ] '}
               </Text>
+              {link(t.ref)}
+              <Text color={t.isDone ? FAINT : WHITE}>{` ${fit(t.title, room - 4 - t.ref.text.length - 1 - (t.source.length + 3))}`}</Text>
+              <Text color={FAINT}>{` (${t.source})`}</Text>
             </Text>
           ))}
-        {!isGithubHidden && drafts.length > 0 && (
+
+          {header('GITHUB')}
+          {isGithubHidden && <Text color={FAINT}>Hidden. Press g or click Show GitHub.</Text>}
+          {!isGithubHidden && sub(`Review requested from you (${b.reviews.length})`)}
+          {!isGithubHidden && byRepo(b.reviews).map(([repo, prsOf]) => (
+            <Text wrap="truncate-end">
+              <Text color={WHITE}>{`  • ${repo}: `}</Text>
+              {list(
+                `  • ${repo}: `.length,
+                prsOf.map(p => ({
+                  len: p.ref.text.length + (p.isDraft ? 6 : 0),
+                  nodes: [link(p.ref), ...(p.isDraft ? [<Text color={FAINT}> draft</Text>] : [])],
+                })),
+              )}
+            </Text>
+          ))}
+          {!isGithubHidden && sub(`Your open PRs (${b.prs.length}, ${drafts.length} draft)`)}
+          {!isGithubHidden &&
+            ready.map(p => (
+              <Text wrap="truncate-end">
+                <Text color={FAINT}>{'  • '}</Text>
+                {dot(p)}
+                {link(p.ref, GREEN)}
+                {p.review ? <Text color={reviewColor(p.review)}>{` ${p.review}`}</Text> : <Text></Text>}
+                <Text color={WHITE}>
+                  {` ${fit(p.title, room - 6 - p.ref.text.length - (p.review ? p.review.length + 1 : 0) - 1)}`}
+                </Text>
+              </Text>
+            ))}
+          {!isGithubHidden && drafts.length > 0 && (
+            <Text wrap="truncate-end">
+              <Text color={FAINT}>{'  • Drafts: '}</Text>
+              {list(12, drafts.map(p => ({ len: p.ref.text.length + 2, nodes: [dot(p), link(p.ref)] })))}
+            </Text>
+          )}
+          {!isGithubHidden && sub(`Assigned issues (${b.issueCount})`)}
+          {!isGithubHidden && b.issues.map(r => (
+            <Text wrap="truncate-end">
+              <Text color={WHITE}>{`  • ${r.repo}: ${r.count} open`}</Text>
+              <Text color={WHITE}>{r.epics.length > 0 ? ', epics ' : r.recent.length > 0 ? ', latest ' : ''}</Text>
+              {list(
+                `  • ${r.repo}: ${r.count} open`.length + (r.epics.length > 0 ? 8 : 9),
+                (r.epics.length > 0 ? r.epics : r.recent).map(refItem),
+              )}
+            </Text>
+          ))}
+          {!isGithubHidden && sub('Recently merged')}
+          {!isGithubHidden && b.merged.slice(0, 3).map(p => (
+            <Text wrap="truncate-end">
+              <Text color={FAINT}>{`  • ${p.day.slice(5)} `}</Text>
+              {link(p.ref, MAGENTA)}
+              <Text color={WHITE}>{` ${fit(p.title, room - 10 - p.ref.text.length - 1)}`}</Text>
+            </Text>
+          ))}
           <Text wrap="truncate-end">
-            <Text color={FAINT}>{'  • Drafts: '}</Text>
-            {list(12, drafts.map(p => ({ len: p.ref.text.length + 2, nodes: [dot(p), link(p.ref)] })))}
+            <Text color={FAINT}>{'  • '}</Text>
+            {link({ text: `${b.merged.length} merged in 14 days`, url: b.mergedUrl }, GREEN)}
+            <Text color={FAINT}>
+              {mergedRepos.length > 0 ? fit(`: ${mergedRepos.join(', ')}`, room - 4 - `${b.merged.length} merged in 14 days`.length) : ''}
+            </Text>
           </Text>
+          </Box>
         )}
-        {!isGithubHidden && sub(`Assigned issues (${b.issueCount})`)}
-        {!isGithubHidden && b.issues.map(r => (
-          <Text wrap="truncate-end">
-            <Text color={WHITE}>{`  • ${r.repo}: ${r.count} open`}</Text>
-            <Text color={WHITE}>{r.epics.length > 0 ? ', epics ' : r.recent.length > 0 ? ', latest ' : ''}</Text>
-            {list(
-              `  • ${r.repo}: ${r.count} open`.length + (r.epics.length > 0 ? 8 : 9),
-              (r.epics.length > 0 ? r.epics : r.recent).map(refItem),
-            )}
-          </Text>
-        ))}
-        {!isGithubHidden && sub('Recently merged')}
-        {!isGithubHidden && b.merged.slice(0, 3).map(p => (
-          <Text wrap="truncate-end">
-            <Text color={FAINT}>{`  • ${p.day.slice(5)} `}</Text>
-            {link(p.ref, MAGENTA)}
-            <Text color={WHITE}>{` ${fit(p.title, room - 10 - p.ref.text.length - 1)}`}</Text>
-          </Text>
-        ))}
-        <Text wrap="truncate-end">
-          <Text color={FAINT}>{'  • '}</Text>
-          {link({ text: `${b.merged.length} merged in 14 days`, url: b.mergedUrl }, GREEN)}
-          <Text color={FAINT}>
-            {mergedRepos.length > 0 ? fit(`: ${mergedRepos.join(', ')}`, room - 4 - `${b.merged.length} merged in 14 days`.length) : ''}
-          </Text>
-        </Text>
+
         <Box marginTop={1}>
-          <Text color={FAINT}>{fit('Refreshes every 15 min. /forge-refresh refreshes now.', room)}</Text>
+          <Text color={FAINT}>{fit('Refreshes every 15 min. /forge refresh refreshes now; /forge help lists the rest.', room)}</Text>
         </Box>
       </Box>
     )
@@ -1500,5 +1537,4 @@ export const register: Register = (on, options) => {
   on('turn.complete', onTurnComplete)
   on('session.compact', onCompact).catch(onCompactFailed)
   on('session.load', onLoad).catch(onLoadFailed)
-  on('command.run', { command: 'forge-capture' }, onCaptureCommand)
 }

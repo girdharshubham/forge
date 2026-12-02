@@ -343,7 +343,7 @@ test('an entry changed while the capture ran fails that attempt, and the retry w
   expect(seen.order.at(-1)).toBe('core')
 })
 
-// ---------------------------------------------------------------- session end and /forge-capture
+// ---------------------------------------------------------------- session end and /forge capture
 
 test('session end records what is left as pending, with no model call', async ($, on) => {
   const files = initialised()
@@ -360,7 +360,7 @@ test('session end records what is left as pending, with no model call', async ($
   expect(pending.stretches.map(s => s.reason)).toEqual(['session ended'])
 })
 
-test('/forge-capture captures a pending stretch from its transcript and clears it', async ($, on) => {
+test('/forge capture captures a pending stretch from its transcript and clears it', async ($, on) => {
   const files = initialised()
   const seen = fresh()
   const old = '/transcripts/s0.jsonl'
@@ -374,7 +374,7 @@ test('/forge-capture captures a pending stretch from its transcript and clears i
   files.set('knowledge/.pending.json', { text: JSON.stringify({ stretches: [{ transcriptPath: old, fromByte: 0, toByte: jsonl.length + 1, reason: 'session ended', at: `${DAY}T10:00:00.000Z` }] }), version: 1 })
   const release = `---\ntype: process\nname: release\nsummary: How a release is approved\nlinks: []\nsource: session ${DAY}\nverified:\n---\n\n- The release process needs two approvals.\n`
   engine(on, files, [reply([{ path: 'processes/release.md', content: release }], ['added processes/release.md']), reply([])], seen)
-  const out = await $.command.run({ command: 'forge-capture', args: '' } as never)
+  const out = await $.command.run({ command: 'forge', args: 'capture' } as never)
 
   expect(seen.prompts[0]).toContain('The release process needs two approvals.')
   expect(files.get('knowledge/processes/release.md')?.text).toBe(release)
