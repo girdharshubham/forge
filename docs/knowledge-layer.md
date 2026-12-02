@@ -1,6 +1,6 @@
 # Knowledge layer
 
-Status: built and released in Forge 0.3.0 (the first slice) and 0.4.0 (scale, git history and `/forge check`). In evaluation on a real project.
+Status: built and released in Forge 0.3.0 (the first slice), 0.4.0 (scale, git history and `/forge check`) and 0.5.0 (entries attached to messages and tool output, grounded captures, review and revert). In evaluation on a real project.
 
 ## Problem
 
@@ -112,6 +112,37 @@ Failure handling:
 3. If all 3 fail, Forge holds the compaction and asks you: retry again, or let it go ahead and capture that stretch later from the transcript with `/forge-capture`. The context may be full at this point, so Forge never blocks without asking. Where there is no one to ask (a `-p` run) or you dismiss the question, the compaction goes ahead.
 4. A stretch that was compacted without a capture is recorded as pending, and the Forge pane shows it until it is captured. Pending stretches are byte ranges of the session's transcript, kept in `knowledge/.pending.json`, which `/forge init` adds to `knowledge/.gitignore`.
 5. A capture hook that throws or overruns its budget lets the compaction go ahead and records the stretch as pending.
+
+### Bringing entries into the conversation
+
+The index alone leaves it to Claude to open an entry. Forge also attaches entries itself:
+
+- **On each message you send** (`prompt.submit`, never for a slash command), Forge attaches:
+  - every entry whose file name, `name` or one of its `aliases` the message contains as a whole word. A hyphen after a name still matches, so `billing-api-7f` matches `billing-api`, but `cluster-1` does not match inside `cluster-11`;
+  - the entries a low-effort model call picks. It is given the whole index, sent with the prompt cache, the last 6 messages and the new message. This finds references by description, by pronoun or through the recent messages.
+- **On each tool result** of the main conversation (`tool.call`), Forge attaches the entries the output names, up to 3.
+- At most 6 entries, or 16,000 characters, come with one message. An entry is attached once per conversation; a compaction or a swap clears that, so it comes again when it is next referred to.
+- Each attached entry carries a trust mark from its `verified` date: checked on a date, checked over 30 days ago, or never checked. The last two tell Claude to check the live system before acting.
+- Where the model check fails, the exact matches still come, and the debug log says so.
+
+### Grounded captures
+
+A capture's reply gives, for every bullet it adds or rewords, a quote from the conversation that shows it, and for every bullet it removes, a quote that shows it no longer holds. Forge checks each quote word for word against the stretch: case, quote marks, dashes and runs of space do not count, and a quote needs at least 3 words. Then:
+
+- an added bullet without a quote found in the stretch is dropped;
+- a removed bullet without one is put back;
+- a new alias stays only if the stretch uses it;
+- a new entry with no grounded bullet is not written.
+
+The capture's notes in the transcript list each dropped or kept fact.
+
+### Review and revert
+
+Where `knowledge/` is its own repository, `/forge review` lists the commits since your last review, with the files each changed, and `/forge review <commit>` shows one. `/forge revert <commit>` runs `git revert`, then rebuilds the index and commits it. A revert that conflicts is aborted, and Forge says so. Arguments must be commit hashes, so no other text reaches git.
+
+### Hit counts
+
+Forge counts, across sessions, in its store per project: messages, messages that referred to entries, entries attached by name, by the model check and from tool output, and Claude's own reads of entry files, with those that were already attached. A read of an entry Forge had not attached is a possible miss. `/forge check` and the pane show the counts.
 
 ### In the Forge pane
 

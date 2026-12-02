@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { capIndex, checkReport, chunks, ENTRIES_CHARS, entryProblem, INDEX_CHARS, isEntryPath, parseReply, parseSelect, pickEntries, renderIndex, transcriptText } from './knowledge'
+import { capIndex, checkReport, chunks, ENTRIES_CHARS, entryProblem, groundChange, INDEX_CHARS, isEntryPath, nameMatches, parseReply, parseSelect, pickEntries, renderIndex, transcriptText, trustOf } from './knowledge'
 
 const DAY = '2026-10-23'
 const NOW = Date.parse(`${DAY}T12:00:00Z`)
@@ -22,6 +22,8 @@ verified: ${DAY}
 const ROWS = [
   { role: 'user', text: 'Where does the orders schema live?', toolUses: [] },
   { role: 'assistant', text: 'It lives on orders-db, a PostgreSQL 16 server on the private network.', toolUses: [] },
+  // The facts the scripted replies add, said in the conversation so that their quotes are found.
+  { role: 'user', text: 'Reachable only from the app network. Admin key sk-abc123 is in the vault. Backups: point-in-time restore, 35 days.', toolUses: [] },
 ]
 
 const pause = (ms: number) => new Promise<void>(r => (globalThis as unknown as { setTimeout: (f: () => void, n: number) => void }).setTimeout(r, ms))
@@ -74,10 +76,23 @@ function memoryFs(on: any, files: Map<string, File>) {
 // A reply is the model's text, an Error for a failed call, or a function run while the model answers.
 type Reply = string | Error | (() => string)
 
-function engine(on: any, files: Map<string, File>, replies: Reply[], seen: { prompts: string[]; logs: string[]; order: string[]; asks: string[] }, answer?: string, now = NOW) {
+function engine(on: any, files: Map<string, File>, replies: Reply[], seen: { prompts: string[]; logs: string[]; order: string[]; asks: string[]; toolText?: string }, answer?: string, now = NOW) {
   memoryFs(on, files)
   on('clock.now', () => ({ value: now }))
   on('session.cwd', () => ({ value: '/work' }))
+  const store = new Map<string, { value: unknown; version: number }>()
+  on('store.get', (_: unknown, e: { key: string; isVersioned?: boolean }) => {
+    const held = store.get(e.key)
+
+    return e.isVersioned ? { value: held?.value, version: held?.version ?? 0 } : { value: held?.value }
+  })
+  on('store.set', (_: unknown, e: { key: string; value: unknown; ifVersion?: number }) => {
+    const now = store.get(e.key)?.version ?? 0
+    if (e.ifVersion !== undefined && e.ifVersion !== now) return { value: { isSet: false, version: now } }
+    store.set(e.key, { value: e.value, version: now + 1 })
+
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: now + 1 } }
+  })
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('session.info', () => ({ value: { transcriptPath: TRANSCRIPT } }))
   on('session.messages', () => ({ value: ROWS }))
@@ -89,6 +104,7 @@ function engine(on: any, files: Map<string, File>, replies: Reply[], seen: { pro
   })
   on('command.register', (_: unknown, e: { name: string }) => ({ value: { command: e.name } }))
   on('tool.call', (_: unknown, e: { tool: string; questions?: { question: string }[] }) => {
+    if (e.tool === 'Bash' || e.tool === 'Read') return { result: {}, text: seen.toolText ?? '' }
     if (e.tool !== 'AskUserQuestion') return { isError: true, result: undefined, text: 'not in the test' }
     const q = e.questions?.[0]?.question ?? ''
     seen.asks.push(q)
@@ -112,7 +128,7 @@ function engine(on: any, files: Map<string, File>, replies: Reply[], seen: { pro
   })
 }
 
-const fresh = () => ({ prompts: [] as string[], logs: [] as string[], order: [] as string[], asks: [] as string[] })
+const fresh = () => ({ prompts: [] as string[], logs: [] as string[], order: [] as string[], asks: [] as string[], toolText: '' })
 
 const initialised = () =>
   new Map<string, File>([
@@ -120,7 +136,17 @@ const initialised = () =>
     ['knowledge/systems/.gitkeep', { text: '', version: 1 }],
   ])
 
-const reply = (changes: { path: string; content: string }[], notes: string[] = []) => JSON.stringify({ changes, notes })
+// A scripted capture reply. Each bullet quotes itself as evidence, so it holds
+// wherever the conversation says the bullet word for word.
+const reply = (changes: { path: string; content: string; evidence?: { bullet: string; quote: string }[]; removals?: { bullet: string; quote: string }[] }[], notes: string[] = []) =>
+  JSON.stringify({
+    changes: changes.map(c => ({
+      ...c,
+      evidence: c.evidence ?? [...c.content.matchAll(/^- (.+)$/gm)].map(m => ({ bullet: m[1], quote: m[1] })),
+      removals: c.removals ?? [],
+    })),
+    notes,
+  })
 
 // ---------------------------------------------------------------- pure helpers
 
@@ -346,7 +372,7 @@ test('/forge-capture captures a pending stretch from its transcript and clears i
     .join('\n')
   files.set(old, { text: `${jsonl}\n`, version: 1 })
   files.set('knowledge/.pending.json', { text: JSON.stringify({ stretches: [{ transcriptPath: old, fromByte: 0, toByte: jsonl.length + 1, reason: 'session ended', at: `${DAY}T10:00:00.000Z` }] }), version: 1 })
-  const release = `---\ntype: process\nname: release\nsummary: How a release is approved\nlinks: []\nsource: session ${DAY}\nverified:\n---\n\n- A release needs two approvals.\n`
+  const release = `---\ntype: process\nname: release\nsummary: How a release is approved\nlinks: []\nsource: session ${DAY}\nverified:\n---\n\n- The release process needs two approvals.\n`
   engine(on, files, [reply([{ path: 'processes/release.md', content: release }], ['added processes/release.md']), reply([])], seen)
   const out = await $.command.run({ command: 'forge-capture', args: '' } as never)
 
@@ -363,8 +389,6 @@ function startQuietly(on: any) {
   on('clock.every', () => ({ deny: 'no timers in the test' }))
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'offline', isStdoutTruncated: false, isStderrTruncated: false } }))
-  on('store.get', () => ({ value: undefined }))
-  on('store.set', () => ({ value: undefined }))
 }
 
 const PANE = {
@@ -508,11 +532,18 @@ test('the check report names wrong types, shared names and the size against the 
 })
 
 // git in knowledge/, played by the test: its repository state and the commits it made.
-function fakeGit(on: any, state: { prefix: string | null; commits: string[]; commitError?: string; isMissing?: boolean }) {
+function fakeGit(on: any, state: { prefix: string | null; commits: string[]; commitError?: string; isMissing?: boolean; calls?: string[]; log?: string; revertError?: string }) {
   on('process.run', (_: unknown, e: { argv: readonly string[] }) => {
     if (state.isMissing) return { deny: 'ENOENT: git' }
     const args = e.argv.slice(3)
+    state.calls?.push(args.join(' '))
     const ok = (stdout = '', exitCode = 0, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return ok('9f8e7d6c5b4a\n')
+    if (args[0] === 'cat-file') return ok()
+    if (args[0] === 'log') return ok(state.log ?? '')
+    if (args[0] === 'show' && args.includes('--stat')) return ok(' systems/orders-db.md | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n')
+    if (args[0] === 'show') return ok('1a2b3c4 2026-10-23 12:00 chore: capture knowledge on request\n\n-- Old fact.\n+- New fact.\n')
+    if (args[0] === 'revert') return state.revertError ? ok('', 1, state.revertError) : ok()
     if (args[0] === 'rev-parse') return state.prefix === null ? ok('', 128, 'fatal: not a git repository') : ok(`${state.prefix}\n`)
     if (args[0] === 'init') {
       state.prefix = ''
@@ -635,4 +666,173 @@ test('/forge check reports on the folder', async ($, on) => {
   expect(out.text).toContain('2 entries')
   expect(out.text).toContain('people/orders-db.md: type is not person')
   expect(out.text).toContain('Captures are committed in knowledge/.')
+})
+
+// ---------------------------------------------------------------- 0.5.0: grounding, attaching, review
+
+const SAID = 'orders-db runs PostgreSQL 16. People call it the order store. The weekly backup check moved to Mondays.'
+
+test('a fact stays only with a quote from the conversation, and a removal needs one too', () => {
+  const before = `---\ntype: system\nname: orders-db\nsummary: s\naliases: []\nlinks: []\nsource: x\nverified:\n---\n\n- Holds the orders schema.\n- Backups run nightly.\n`
+  const content = `---\ntype: system\nname: orders-db\nsummary: s\naliases: [the order store, the vault]\nlinks: []\nsource: x\nverified:\n---\n\n- Holds the orders schema.\n- Runs PostgreSQL 16.\n- Runs on three nodes.\n`
+  const r = groundChange(before, {
+    path: 'systems/orders-db.md',
+    content,
+    evidence: [
+      { bullet: 'Runs PostgreSQL 16.', quote: 'orders-db runs PostgreSQL 16' },
+      { bullet: 'Runs on three nodes.', quote: 'three nodes' },
+    ],
+    removals: [],
+  }, SAID)
+  // Grounded: kept. A two-word quote: dropped. Removed with no quote: kept. An alias the conversation never used: dropped.
+  expect(r.content).toContain('- Runs PostgreSQL 16.')
+  expect(r.content).not.toContain('three nodes')
+  expect(r.content).toContain('- Backups run nightly.')
+  expect(r.content).toContain('aliases: [the order store]')
+  expect(r.notes.some(n => n.startsWith('dropped a fact with no quote'))).toBe(true)
+  expect(r.notes.some(n => n.startsWith('kept a fact the capture removed with no quote'))).toBe(true)
+  expect(r.notes.some(n => n.includes('the vault'))).toBe(true)
+
+  const removed = groundChange(before, {
+    path: 'systems/orders-db.md',
+    content: before.replace('- Backups run nightly.\n', ''),
+    evidence: [],
+    removals: [{ bullet: 'Backups run nightly.', quote: 'The weekly backup check moved to Mondays' }],
+  }, SAID)
+  expect(removed.content).not.toContain('Backups run nightly.')
+  expect(groundChange(before, { path: 'systems/orders-db.md', content: before, evidence: [], removals: [] }, SAID).content).toBe(null)
+  expect(groundChange(undefined, { path: 'systems/new.md', content: '---\ntype: system\nname: new\nsummary: s\n---\n\n- Guessed.\n', evidence: [], removals: [] }, SAID).content).toBe(null)
+})
+
+test('names, aliases and trust marks', () => {
+  const billing = { path: 'systems/billing-api.md', text: '---\ntype: system\nname: billing-api\nsummary: Bills customers\naliases: [the invoicer, invoicer]\n---\n\n- x\n' }
+  const c1 = { path: 'systems/cluster-1.md', text: '---\ntype: system\nname: cluster-1\nsummary: c\n---\n' }
+  const c11 = { path: 'systems/cluster-11.md', text: '---\ntype: system\nname: cluster-11\nsummary: c\n---\n' }
+  expect(renderIndex([billing])).toContain('- systems/billing-api.md: Bills customers (also: the invoicer, invoicer)')
+  expect(nameMatches([billing, c1, c11], 'Is the Invoicer on cluster-11 yet?').map(e => e.path)).toEqual(['systems/billing-api.md', 'systems/cluster-11.md'])
+  expect(nameMatches([billing, c1], 'pod billing-api-7f on cluster-1-pool').map(e => e.path)).toEqual(['systems/billing-api.md', 'systems/cluster-1.md'])
+  expect(nameMatches([billing], 'old-billing-api')).toEqual([])
+  expect(trustOf(billing.text, DAY)).toContain('never checked against a live system')
+  expect(trustOf('---\nverified: 2026-10-20\n---\n', DAY)).toBe('checked 2026-10-20')
+  expect(trustOf('---\nverified: 2026-08-01\n---\n', DAY)).toContain('83 days ago: check the live system')
+})
+
+const BILLING = '---\ntype: system\nname: billing-api\nsummary: Made-up service that bills customers\naliases: [the invoicer]\nlinks: []\nsource: test\nverified: 2026-10-20\n---\n\n- Runs on cluster-11.\n'
+
+// A project with three entries and their index, for the attaching tests.
+function attachProject(): Map<string, File> {
+  const files = initialised()
+  files.set('knowledge/systems/orders-db.md', { text: ORDERS_DB, version: 1 })
+  files.set('knowledge/systems/billing-api.md', { text: BILLING, version: 1 })
+  files.set('knowledge/people/dana-ruiz.md', { text: '---\ntype: person\nname: dana-ruiz\nsummary: DBA on call\nlinks: []\nsource: test\nverified:\n---\n\n- Approves schema changes.\n', version: 1 })
+  files.set('knowledge/INDEX.md', {
+    text: renderIndex([...files.entries()].filter(([k]) => /knowledge\/\w+\/.+\.md$/.test(k)).map(([k, f]) => ({ path: k.slice('knowledge/'.length), text: f.text }))),
+    version: 1,
+  })
+
+  return files
+}
+
+test('a message brings the entries it names, and the ones the model check picks, once per conversation', async ($, on) => {
+  const files = attachProject()
+  const seen = fresh()
+  // Model replies: the checks for the first two messages, the capture at the compaction, the check for the third.
+  engine(on, files, [JSON.stringify({ paths: ['people/dana-ruiz.md'] }), JSON.stringify({ paths: [] }), reply([]), JSON.stringify({ paths: [] })], seen)
+  const contexts: (readonly string[] | undefined)[] = []
+  on('prompt.submit', (_, e) => {
+    contexts.push(e.context)
+
+    return { text: e.text, context: e.context }
+  })
+  await $.prompt.submit({ text: 'Can the invoicer move today, and who signs off the schema change?', wait: false, origin: { kind: 'composer' } } as never)
+  const first = contexts[0]?.join('\n') ?? ''
+  expect(first).toContain('=== knowledge/systems/billing-api.md (checked 2026-10-20)')
+  expect(first).toContain('=== knowledge/people/dana-ruiz.md (never checked against a live system')
+  expect(first).not.toContain('orders-db.md')
+  expect(seen.prompts[0]).toContain('The index:')
+
+  // Named again: already in the context, so nothing new comes along.
+  await $.prompt.submit({ text: 'And the invoicer after that?', wait: false, origin: { kind: 'composer' } } as never)
+  expect(contexts[1]).toBeUndefined()
+
+  // After a compaction the summary has replaced it, so it comes again.
+  await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
+  seen.order.length = 0
+  await $.prompt.submit({ text: 'Where does the invoicer run?', wait: false, origin: { kind: 'composer' } } as never)
+  expect(contexts.at(-1)?.join('\n') ?? '').toContain('knowledge/systems/billing-api.md')
+})
+
+test('a slash command brings no entries and costs no model call', async ($, on) => {
+  const seen = fresh()
+  engine(on, attachProject(), [], seen)
+  const contexts: (readonly string[] | undefined)[] = []
+  on('prompt.submit', (_, e) => {
+    contexts.push(e.context)
+
+    return { text: e.text }
+  })
+  await $.prompt.submit({ text: '/forge check the invoicer', command: { name: 'forge', args: 'check the invoicer' }, wait: false, origin: { kind: 'composer' } } as never)
+  expect(contexts[0]).toBeUndefined()
+  expect(seen.prompts.length).toBe(0)
+})
+
+test('tool output that names an entry brings it, and Claude reading one itself counts as a miss', async ($, on) => {
+  const seen = fresh()
+  engine(on, attachProject(), [reply([])], seen)
+  // A fresh conversation: the module keeps the entries attached in an earlier test.
+  await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
+  seen.toolText = 'NAME            STATUS\nbilling-api-7f  Running on cluster-11\norders-db-0     Running'
+  const r = (await $.tool.call({ tool: 'Bash', command: 'kubectl get pods' } as never)) as { context?: readonly string[] }
+  const block = r.context?.join('\n') ?? ''
+  expect(block).toContain('because this tool output names them')
+  expect(block).toContain('knowledge/systems/orders-db.md')
+  expect(block).toContain('knowledge/systems/billing-api.md')
+
+  seen.toolText = 'the file'
+  await $.tool.call({ tool: 'Read', file_path: '/work/knowledge/people/dana-ruiz.md' } as never)
+  await $.tool.call({ tool: 'Read', file_path: '/work/knowledge/systems/orders-db.md' } as never)
+  const out = (await $.command.run({ command: 'forge', args: 'check' } as never)) as { text: string }
+  expect(out.text).toContain('attached 0 by name, 0 by the model check and 2 from tool output')
+  expect(out.text).toContain('Claude opened entries 2 times, 1 of them not attached: 1 possible miss.')
+})
+
+test('/forge review lists the captures since the last review, and shows one', async ($, on) => {
+  const files = initialised()
+  const repo = { prefix: '' as string | null, commits: [] as string[], calls: [] as string[], log: '1a2b3c4\t10-23 12:00\tchore: capture knowledge on request\n' }
+  engine(on, files, [], fresh())
+  fakeGit(on, repo)
+  const list = (await $.command.run({ command: 'forge', args: 'review' } as never)) as { text: string }
+  expect(list.text).toContain('- 1a2b3c4  10-23 12:00  capture knowledge on request')
+  expect(list.text).toContain('systems/orders-db.md | 2 +-')
+  expect(repo.calls).toContain('log --format=%h%x09%ad%x09%s --date=format-local:%m-%d %H:%M -n 10')
+
+  repo.log = ''
+  const again = (await $.command.run({ command: 'forge', args: 'review' } as never)) as { text: string }
+  expect(again.text).toBe('Forge: no captures since your last review.')
+  expect(repo.calls.some(c => c.includes('9f8e7d6c5b4a..HEAD'))).toBe(true)
+
+  const one = (await $.command.run({ command: 'forge', args: 'review 1a2b3c4' } as never)) as { text: string }
+  expect(one.text).toContain('+- New fact.')
+  const bad = (await $.command.run({ command: 'forge', args: 'review HEAD; rm -rf /' } as never)) as { text: string }
+  expect(bad.text).toContain('is not a commit')
+})
+
+test('/forge revert undoes a capture and rebuilds the index, and a failed revert is aborted', async ($, on) => {
+  const files = initialised()
+  files.set('knowledge/systems/orders-db.md', { text: ORDERS_DB, version: 1 })
+  const repo = { prefix: '' as string | null, commits: [] as string[], calls: [] as string[] }
+  engine(on, files, [], fresh())
+  fakeGit(on, repo)
+  const done = (await $.command.run({ command: 'forge', args: 'revert 1a2b3c4' } as never)) as { text: string }
+  expect(done.text).toBe('Forge: reverted 1a2b3c4 and rebuilt the index.')
+  expect(repo.calls).toContain('revert --no-edit 1a2b3c4')
+  expect(files.get('knowledge/INDEX.md')?.text).toContain('- systems/orders-db.md:')
+  expect(repo.commits).toEqual(['chore: rebuild the knowledge index after a revert'])
+
+  const failing = { prefix: '' as string | null, commits: [] as string[], calls: [] as string[], revertError: 'error: could not revert 1a2b3c4' }
+  repo.calls.length = 0
+  Object.assign(repo, failing)
+  const failed = (await $.command.run({ command: 'forge', args: 'revert 1a2b3c4' } as never)) as { text: string }
+  expect(failed.text).toContain('could not revert 1a2b3c4')
+  expect(repo.calls).toContain('revert --abort')
 })

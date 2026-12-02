@@ -3,7 +3,7 @@
 import { atom, read, update } from 'claude-code'
 import type { CatchHandler, EngineInterface, Hook, SessionMessage } from 'claude-code'
 
-import type { ForgeKnowledgeStatus } from '../types'
+import type { ForgeKnowledgeStats, ForgeKnowledgeStatus } from '../types'
 
 type Api = EngineInterface
 
@@ -32,16 +32,25 @@ const TOOL_RESULT_CHARS = 4_000
 const ENTRY_BYTES = 64 * 1024
 // One $.fs read takes at most 4 MiB, so a transcript is read in pieces this size.
 const READ_BYTES = 4 * 1024 * 1024
+// How many entries, and how much of their text, one message or tool result brings along.
+export const ATTACH_ENTRIES = 6
+export const ATTACH_CHARS = 16_000
+const TOOL_ATTACH_ENTRIES = 3
+// An entry whose last check is older than this is marked for a live check.
+const STALE_DAYS = 30
 const RETRY = 'Retry the capture'
 const LATER = 'Compact now, capture later'
 
-export type Change = { path: string; content: string }
+// A bullet a capture adds or removes, and the words of the conversation that show it.
+export type Evidence = { bullet: string; quote: string }
+export type Change = { path: string; content: string; evidence?: Evidence[]; removals?: Evidence[] }
 export type Reply = { changes: Change[]; notes: string[] }
 export type Entry = { path: string; text: string; version?: number }
 // A stretch of a transcript that was compacted or left without a capture, by byte range.
 export type Stretch = { transcriptPath: string; fromByte: number; toByte: number; reason: string; at: string }
 
-const NO_STATUS: ForgeKnowledgeStatus = { hasFolder: false, entries: 0, byType: [], pending: [], lastCapture: null, activity: '', isFailed: false }
+const NO_STATS: ForgeKnowledgeStats = { since: '', messages: 0, withEntries: 0, byName: 0, byModel: 0, fromTools: 0, opened: 0, openedAttached: 0 }
+const NO_STATUS: ForgeKnowledgeStatus = { hasFolder: false, entries: 0, byType: [], pending: [], lastCapture: null, activity: '', isFailed: false, stats: NO_STATS }
 export const knowledge = atom({ plugin: 'forge', key: 'knowledge' } as const, NO_STATUS, { shape: 'knowledge-1' })
 
 // Where the last capture ended: the newest row then, and the transcript's size then.
@@ -55,6 +64,10 @@ let zone = 'UTC'
 // Pending stretches whose transcript could not be read in this session, by key.
 const unreadable = new Set<string>()
 const stretchKey = (s: Stretch) => `${s.transcriptPath}:${s.fromByte}:${s.toByte}`
+// Entries read from disk, by path, kept until their version moves.
+const entryCache = new Map<string, { version: number | undefined; text: string }>()
+// Entries attached since the last compaction or swap, by path and version: they are already in the context.
+const attached = new Map<string, number | undefined>()
 // Captures in this session run one at a time, so two never write the same entry at once.
 let queue: Promise<unknown> = Promise.resolve()
 
@@ -96,6 +109,23 @@ export function entryProblem(change: Change): string | null {
   return null
 }
 
+/** A frontmatter list such as `[a, b]` as its items. */
+export function listOf(value: string | undefined): string[] {
+  return (value ?? '')
+    .replace(/^\[|\]$/g, '')
+    .split(',')
+    .map(x => x.trim().replace(/^["']|["']$/g, ''))
+    .filter(x => x !== '')
+}
+
+/** Every name an entry answers to: its file name, its name and its aliases. */
+export function namesOf(e: Entry): string[] {
+  const fm = frontmatter(e.text)
+  const base = (e.path.split('/')[1] ?? '').replace(/\.md$/, '')
+
+  return [...new Set([base, fm?.name ?? '', ...listOf(fm?.aliases)].filter(n => n.length >= 3))]
+}
+
 /** INDEX.md: one line per entry, grouped by type folder. */
 export function renderIndex(entries: readonly Entry[]): string {
   const lines = ['# Knowledge index', '', 'One line per entry: its file under knowledge/, then its summary. Read the file when the work touches that thing.']
@@ -104,7 +134,11 @@ export function renderIndex(entries: readonly Entry[]): string {
     const inFolder = entries.filter(e => e.path.startsWith(`${folder}/`)).sort((a, b) => a.path.localeCompare(b.path))
     if (inFolder.length === 0) continue
     lines.push('', `## ${folder}`)
-    for (const e of inFolder) lines.push(`- ${e.path}: ${frontmatter(e.text)?.summary ?? ''}`)
+    for (const e of inFolder) {
+      const fm = frontmatter(e.text)
+      const aliases = listOf(fm?.aliases)
+      lines.push(`- ${e.path}: ${fm?.summary ?? ''}${aliases.length > 0 ? ` (also: ${aliases.join(', ')})` : ''}`)
+    }
   }
 
   return `${lines.join('\n')}\n`
@@ -263,6 +297,7 @@ A file is named after its thing, in lower case with hyphens, such as systems/ord
 type: system
 name: orders-db
 summary: one line that says what the thing is
+aliases: [other names people use for it]
 links: [environments/prod, people/dba-on-call]
 source: where the facts came from, such as the session date or the command that showed them
 verified: YYYY-MM-DD
@@ -271,6 +306,9 @@ verified: YYYY-MM-DD
 - One fact per bullet.
 
 Rules:
+- Every bullet you add or reword needs evidence: the bullet exactly as you wrote it, and a quote of at least three words copied word for word from the conversation that shows it. A bullet without such a quote is dropped.
+- To remove a bullet from an existing file, list it under removals with a quote that shows it no longer holds. A bullet removed without one is kept.
+- When the conversation calls a known thing by another name, add that name to its aliases, word for word.
 - One file per thing. A fact goes in its thing's file, never in a dated log.
 - Record only facts the conversation states or shows. Do not guess.
 - Set verified to today's date only when the conversation checked the fact against the live system, such as with a command's output. Otherwise keep the existing value, or leave it empty in a new file.
@@ -360,6 +398,7 @@ What is known about this project's world, one Markdown file per thing. Forge add
 type: system
 name: orders-db
 summary: one line that says what the thing is
+aliases: [other names people use for it]
 links: [environments/prod, people/dba-on-call]
 source: where the facts came from, such as a session date, a doc or a command
 verified: YYYY-MM-DD
@@ -372,11 +411,19 @@ verified: YYYY-MM-DD
 
 - One file per thing, named after it in lower case with hyphens. A fact goes in its thing's file, never in a dated log.
 - type must match the folder. Forge skips a capture's change to a file whose type does not.
+- aliases lists the other names people use for the thing, such as a short name, a hostname or a chart name. Forge matches them in your messages and in command output.
 - verified is the date a fact was last checked against the live system. Leave it empty until then.
 - No secrets, tokens or personal data such as a phone number. Name where a secret is kept instead.
 - INDEX.md is rebuilt from the frontmatter after each capture. Do not edit it by hand.
 - After editing by hand, run /forge check.
 `
+
+const EVIDENCE = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['bullet', 'quote'],
+  properties: { bullet: { type: 'string' }, quote: { type: 'string' } },
+}
 
 export const SCHEMA = {
   type: 'object',
@@ -388,8 +435,13 @@ export const SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['path', 'content'],
-        properties: { path: { type: 'string' }, content: { type: 'string' } },
+        required: ['path', 'content', 'evidence', 'removals'],
+        properties: {
+          path: { type: 'string' },
+          content: { type: 'string' },
+          evidence: { type: 'array', items: EVIDENCE },
+          removals: { type: 'array', items: EVIDENCE },
+        },
       },
     },
     notes: { type: 'array', items: { type: 'string' } },
@@ -413,7 +465,7 @@ export function capturePrompt(today: string, index: string, shown: readonly Entr
     conversation,
     '</conversation>',
     '',
-    'Answer with JSON only, in this shape: {"changes":[{"path":"systems/orders-db.md","content":"..."}],"notes":["added systems/orders-db.md: what it is"]}.',
+    'Answer with JSON only, in this shape: {"changes":[{"path":"systems/orders-db.md","content":"...","evidence":[{"bullet":"Runs PostgreSQL 16.","quote":"orders-db runs PostgreSQL 16"}],"removals":[]}],"notes":["added systems/orders-db.md: what it is"]}.',
     'path is relative to the knowledge folder. Each note is one short line that says what changed in which file.',
   ].join('\n')
 }
@@ -423,13 +475,121 @@ export function parseReply(text: string): Reply {
   const body = text.trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')
   const data = JSON.parse(body) as Partial<Reply>
   if (!Array.isArray(data.changes) || !Array.isArray(data.notes)) throw new Error('the reply is not {changes, notes}')
-  const changes = data.changes.filter((c): c is Change => typeof c?.path === 'string' && typeof c?.content === 'string')
+  const evidenceOf = (list: unknown): Evidence[] =>
+    Array.isArray(list) ? list.filter((x): x is Evidence => typeof x?.bullet === 'string' && typeof x?.quote === 'string') : []
+  const changes = data.changes
+    .filter(c => typeof c?.path === 'string' && typeof c?.content === 'string')
+    .map(c => ({ path: c.path, content: c.content, evidence: evidenceOf(c.evidence), removals: evidenceOf(c.removals) }))
   const notes = data.notes.filter((n): n is string => typeof n === 'string')
 
   return { changes, notes }
 }
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
+
+// Text compared for grounding: case, quote marks, dashes and runs of space do not count.
+const norm = (text: string) =>
+  text
+    .toLowerCase()
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[–—]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+const bulletText = (line: string) => /^\s*- (.+)$/.exec(line)?.[1]?.trim()
+
+/**
+ * A change with every fact checked against the conversation: an added or
+ * reworded bullet stays only with a quote found word for word in it, a removed
+ * bullet goes only with one, and a new alias stays only if the conversation
+ * uses it. Returns the text to write, or null when nothing is left to change.
+ */
+export function groundChange(before: string | undefined, change: Change, conversation: string): { content: string | null; notes: string[] } {
+  const said = norm(conversation)
+  const isQuoted = (q: string) => norm(q).split(' ').length >= 3 && said.includes(norm(q))
+  const shown = new Set((change.evidence ?? []).filter(ev => isQuoted(ev.quote)).map(ev => norm(ev.bullet)))
+  const gone = new Set((change.removals ?? []).filter(ev => isQuoted(ev.quote)).map(ev => norm(ev.bullet)))
+  const oldLines = (before ?? '').split('\n')
+  const oldBullets = oldLines.map(bulletText).filter((b): b is string => b !== undefined)
+  const oldSet = new Set(oldBullets.map(norm))
+  const notes: string[] = []
+  const short = (b: string) => (b.length > 80 ? `${b.slice(0, 79)}…` : b)
+
+  const lines: string[] = []
+  const newSet = new Set<string>()
+  for (const line of change.content.split('\n')) {
+    const b = bulletText(line)
+    if (b !== undefined && !oldSet.has(norm(b)) && !shown.has(norm(b))) {
+      notes.push(`dropped a fact with no quote in ${change.path}: ${short(b)}`)
+      continue
+    }
+    if (b !== undefined) newSet.add(norm(b))
+    lines.push(line)
+  }
+  // Bullets the change took out without a quote that shows they no longer hold.
+  for (const b of oldBullets) {
+    if (newSet.has(norm(b)) || gone.has(norm(b))) continue
+    notes.push(`kept a fact the capture removed with no quote in ${change.path}: ${short(b)}`)
+    while (lines.length > 0 && lines[lines.length - 1]?.trim() === '') lines.pop()
+    lines.push(`- ${b}`)
+  }
+  let content = `${lines.join('\n').replace(/\n*$/, '')}\n`
+
+  // Aliases: one the entry did not have stays only if the conversation uses it.
+  const oldAliases = new Set(listOf(frontmatter(before ?? '')?.aliases).map(norm))
+  const aliases = listOf(frontmatter(content)?.aliases)
+  const keptAliases = aliases.filter(a => oldAliases.has(norm(a)) || said.includes(norm(a)))
+  if (keptAliases.length !== aliases.length) {
+    for (const a of aliases.filter(x => !keptAliases.includes(x))) notes.push(`dropped an alias the conversation does not use in ${change.path}: ${a}`)
+    content = content.replace(/^aliases:.*$/m, `aliases: [${keptAliases.join(', ')}]`)
+  }
+
+  const hasFacts = lines.some(l => bulletText(l) !== undefined)
+  if (before === undefined && !hasFacts) return { content: null, notes: [...notes, `skipped ${change.path}: no fact had a quote`] }
+  if (before !== undefined && norm(before) === norm(content)) return { content: null, notes }
+
+  return { content, notes }
+}
+
+/** The entries whose name or alias `text` contains as a whole word, in entry order. */
+export function nameMatches(entries: readonly Entry[], text: string): Entry[] {
+  const low = text.toLowerCase()
+  // Before a name, a hyphen means a longer name. After it, one is a suffix such
+  // as a pod's (billing-api-7f), while a letter or digit is (cluster-1 in cluster-11).
+  const isBefore = (c: string | undefined) => c !== undefined && /[\w-]/.test(c)
+  const isAfter = (c: string | undefined) => c !== undefined && /\w/.test(c)
+  const has = (name: string) => {
+    const n = name.toLowerCase()
+    for (let at = low.indexOf(n); at >= 0; at = low.indexOf(n, at + 1)) {
+      if (!isBefore(low[at - 1]) && !isAfter(low[at + n.length])) return true
+    }
+
+    return false
+  }
+
+  return entries.filter(e => namesOf(e).some(has))
+}
+
+/** How far to trust an entry: its last live check, or that it has none. */
+export function trustOf(text: string, today: string): string {
+  const verified = frontmatter(text)?.verified ?? ''
+  const at = Date.parse(verified)
+  if (verified === '' || Number.isNaN(at)) return 'never checked against a live system: check before you act on it'
+  const days = Math.floor((Date.parse(today) - at) / 86_400_000)
+
+  return days > STALE_DAYS ? `checked ${verified}, ${days} days ago: check the live system before you act on it` : `checked ${verified}`
+}
+
+/** The context block that brings entries along with a message or a tool result. */
+export function attachBlock(entries: readonly Entry[], today: string, why: string): string {
+  return [
+    `Forge attached these entries from knowledge/ because ${why}. Use them over memory or a summary. Where an entry is marked unchecked or old, check the live system before you act on it.`,
+    ...entries.map(e => `\n=== knowledge/${e.path} (${trustOf(e.text, today)})\n${e.text.trimEnd()}`),
+  ].join('\n')
+}
+
+export const TURN_SYSTEM = `You pick, from a project's knowledge index, the entries a new message refers to: by name, by another name, by description, or through the recent messages ("it", "that cluster", "the outage"). Include an entry whose facts the reply will likely need. List at most 8 paths, most relevant first, only paths in the index. List none when the message does not touch the project's world.`
 
 // ---------------------------------------------------------------- the folder
 
@@ -440,18 +600,29 @@ async function hasFolder($: Api): Promise<boolean> {
   )
 }
 
+// Every entry; a file whose version has not moved comes from the cache.
 async function readEntries($: Api): Promise<Entry[]> {
   const out: Entry[] = []
+  const seen = new Set<string>()
   for (const folder of TYPES) {
     const listed = await $.fs.list(`${ROOT}/${folder}`).catch(() => [])
     for (const f of listed) {
       if (f.kind !== 'file' || !f.name.endsWith('.md')) continue
       const path = `${folder}/${f.name}`
+      seen.add(path)
       const stat = await $.fs.stat(`${ROOT}/${path}`)
-      const text = await $.fs.read(`${ROOT}/${path}`)
-      out.push({ path, text: typeof text === 'string' ? text : '', version: stat.version })
+      const cached = entryCache.get(path)
+      if (cached && stat.version !== undefined && cached.version === stat.version) {
+        out.push({ path, text: cached.text, version: stat.version })
+        continue
+      }
+      const read = await $.fs.read(`${ROOT}/${path}`)
+      const text = typeof read === 'string' ? read : ''
+      entryCache.set(path, { version: stat.version, text })
+      out.push({ path, text, version: stat.version })
     }
   }
+  for (const path of [...entryCache.keys()]) if (!seen.has(path)) entryCache.delete(path)
 
   return out
 }
@@ -485,7 +656,8 @@ async function refreshStatus($: Api): Promise<void> {
   const entries = isThere ? await readEntries($) : []
   const byType = TYPES.map(type => ({ type, count: entries.filter(e => e.path.startsWith(`${type}/`)).length })).filter(t => t.count > 0)
   const pending = isThere ? (await readPending($)).stretches.map(s => ({ reason: s.reason, atMs: Date.parse(s.at), isUnreadable: unreadable.has(stretchKey(s)) })) : []
-  await update($, knowledge, s => ({ ...s, hasFolder: isThere, entries: entries.length, byType, pending }))
+  const stats = ((await $.store.get(await statsKey($)).catch(() => undefined)) as ForgeKnowledgeStats | undefined) ?? NO_STATS
+  await update($, knowledge, s => ({ ...s, hasFolder: isThere, entries: entries.length, byType, pending, stats }))
 }
 
 // What the pane says a capture is doing: empty when idle.
@@ -506,6 +678,8 @@ export async function initKnowledge($: Api): Promise<string> {
     const r = await $.fs.write(path, text, { ifVersion: 0 })
     if (r.isSet) made.push(path)
   }
+  // The next busy-path check looks at the folder again.
+  folderCheck = { atMs: 0, isThere: false }
   // INDEX.md is generated: a run over entries written by hand rebuilds it.
   const entries = await readEntries($)
   const index = renderIndex(entries)
@@ -542,6 +716,8 @@ export async function checkKnowledge($: Api): Promise<string> {
   if (!(await hasFolder($))) return 'Forge: this project has no knowledge/ folder. Run /forge init first.'
   const index = await $.fs.read(INDEX).catch(() => '')
   const lines = checkReport(await readEntries($), typeof index === 'string' ? index : '')
+  const stats = (await $.store.get(await statsKey($))) as ForgeKnowledgeStats | undefined
+  lines.push(...statsLines(stats ?? NO_STATS))
   const state = await repoState($)
   lines.push(
     state === 'own'
@@ -667,8 +843,11 @@ async function captureOnce($: Api, conversation: string): Promise<string[]> {
         notes.push(`skipped ${change.path}: the capture did not see its current text`)
         continue
       }
-      const masked = await $.session.redact(change.content)
-      if (masked !== change.content) notes.push(`masked a credential in ${change.path}`)
+      const grounded = groundChange(before?.text, change, piece)
+      notes.push(...grounded.notes)
+      if (grounded.content === null) continue
+      const masked = await $.session.redact(grounded.content)
+      if (masked !== grounded.content) notes.push(`masked a credential in ${change.path}`)
       const path = `${ROOT}/${change.path}`
       if (before && before.version === undefined) await $.fs.write(path, masked)
       else {
@@ -802,6 +981,7 @@ export async function capturePending($: Api): Promise<string[]> {
 /** Called from Forge's session.start hook with its time zone: the command, the mark and the pane's status. */
 export async function startKnowledge($: Api, timeZone: string): Promise<void> {
   zone = timeZone
+  attached.clear()
   await $.command.register({ name: 'forge-capture', description: 'Capture knowledge from this conversation into knowledge/ now' })
   if (!(await hasFolder($))) return
   await setMark($).catch(() => undefined)
@@ -810,6 +990,9 @@ export async function startKnowledge($: Api, timeZone: string): Promise<void> {
   void capturePending($).catch(() => undefined)
 }
 
+const CONTEXT_RULES =
+  'This project keeps what is known about its world in knowledge/, one file per thing. Before you answer about, or act on, anything the index lists, read its file, unless Forge already attached it. For a name the index does not list, search knowledge/ with Grep before you assume nothing is known. An entry with no recent verified date is a stated fact: check the live system before you act on it.'
+
 export const onPromptContext: Hook<'prompt.context'> = async ($, e, next) => {
   const r = await next(e)
   const index = await $.fs.read(INDEX).catch(() => '')
@@ -817,8 +1000,8 @@ export const onPromptContext: Hook<'prompt.context'> = async ($, e, next) => {
   const shown = capIndex(index)
   const lead =
     shown === index
-      ? 'This project keeps its knowledge in knowledge/. The index below lists one entry per line. Read an entry\'s file before you rely on it, when the work touches that thing.\n\n'
-      : 'This project keeps its knowledge in knowledge/. The index below is cut to fit; knowledge/INDEX.md lists every entry. Read an entry\'s file before you rely on it, when the work touches that thing.\n\n'
+      ? `${CONTEXT_RULES} The index below lists every entry.\n\n`
+      : `${CONTEXT_RULES} The index below is cut to fit; knowledge/INDEX.md lists every entry.\n\n`
 
   return { blocks: [...r.blocks, { name: 'forgeKnowledge', text: lead + shown }] }
 }
@@ -836,8 +1019,11 @@ export const onCompact: Hook<'session.compact'> = async ($, e, next) => {
   if (outcome === 'captured') await setMark($)
   else await pend($, 'compacted without a capture')
   const r = await next(e)
-  // The summary and the kept rows are already captured.
-  if (r.skip === undefined) await setMark($)
+  // The summary and the kept rows are already captured, and attached entries are summarised away.
+  if (r.skip === undefined) {
+    await setMark($)
+    attached.clear()
+  }
 
   return r
 }
@@ -858,8 +1044,9 @@ export const onLoad: Hook<'session.load'> = async ($, e, next) => {
     else await pend($, 'swapped without a capture')
   }
   const r = await next(e)
-  // A new conversation: the mark starts at its end.
+  // A new conversation: the mark starts at its end, and nothing is attached yet.
   markUuid = undefined
+  attached.clear()
   await setMark($).catch(() => undefined)
 
   return r
@@ -894,6 +1081,213 @@ export async function captureNow($: Api): Promise<string> {
 }
 
 export const onCaptureCommand: Hook<'command.run'> = async $ => ({ text: await captureNow($) })
+
+// ---------------------------------------------------------------- attaching entries
+
+let folderCheck = { atMs: 0, isThere: false }
+
+// Whether the project has knowledge/, for the busy paths: a folder found is
+// trusted for 30 seconds, and a missing one is looked for again every time.
+async function hasFolderSoon($: Api): Promise<boolean> {
+  const now = await $.clock.now()
+  if (folderCheck.isThere && now - folderCheck.atMs <= 30_000) return true
+  folderCheck = { atMs: now, isThere: await hasFolder($) }
+
+  return folderCheck.isThere
+}
+
+// The store keys are per project: the session's working directory.
+async function statsKey($: Api): Promise<string> {
+  return `knowledge-stats:${await $.session.cwd().catch(() => '')}`
+}
+
+// Adds to the counts kept across sessions, and shows them in the pane.
+async function count($: Api, add: Partial<Omit<ForgeKnowledgeStats, 'since'>>): Promise<void> {
+  const key = await statsKey($)
+  for (let i = 0; i < 3; i++) {
+    const held = (await $.store.get(key, { isVersioned: true })) as { value?: ForgeKnowledgeStats; version: number }
+    const was = held.value ?? { ...NO_STATS, since: await today($) }
+    const next: ForgeKnowledgeStats = { ...was }
+    for (const [k, v] of Object.entries(add) as [keyof Omit<ForgeKnowledgeStats, 'since'>, number][]) next[k] = (was[k] ?? 0) + v
+    const r = await $.store.set(key, next, { ifVersion: held.version })
+    if (r.isSet) {
+      await update($, knowledge, s => ({ ...s, stats: next }))
+      return
+    }
+  }
+}
+
+// Entries not yet in the context, in order, within the budget; marks them attached.
+function takeNew(entries: readonly Entry[], most: number, budget: number): Entry[] {
+  const out: Entry[] = []
+  let used = 0
+  for (const e of entries) {
+    if (out.length >= most || out.some(x => x.path === e.path)) continue
+    if (attached.has(e.path) && attached.get(e.path) === e.version) continue
+    if (used + e.text.length > budget) continue
+    out.push(e)
+    used += e.text.length
+  }
+  for (const e of out) attached.set(e.path, e.version)
+
+  return out
+}
+
+// The entries a message refers to: by name or alias, then by a model check of
+// the whole index and the recent messages. Null when none is new to the context.
+async function entriesForMessage($: Api, text: string): Promise<string | null> {
+  const entries = await readEntries($)
+  if (entries.length === 0) return null
+  const byName = nameMatches(entries, text)
+  let byModel: Entry[] = []
+  const index = await $.fs.read(INDEX).catch(() => '')
+  if (typeof index === 'string' && index.trim() !== '') {
+    const recent = await $.session.messages({ last: 6 }).catch(() => undefined)
+    const r = await $.model.complete({
+      model: await $.session.model(),
+      effort: 'low',
+      system: TURN_SYSTEM,
+      prompt: [
+        { text: `The index:\n${index}`, cache: true },
+        { text: `Recent messages:\n${clip(Array.isArray(recent) ? messagesText(recent) : '', 6_000)}\n\nThe new message:\n${clip(text, 6_000)}\n\nAnswer with JSON only: {"paths":["systems/orders-db.md"]}.` },
+      ],
+      schema: SELECT_SCHEMA,
+      maxTokens: 2_000,
+    })
+    if (r.isAnswered) {
+      try {
+        byModel = pickEntries(entries, parseSelect(r.text), Number.MAX_SAFE_INTEGER)
+      } catch {
+        // A reply of the wrong shape leaves the name matches alone.
+      }
+    } else $.ui.log(`Forge: the check for entries this message refers to failed (${(r as { reason?: string }).reason ?? 'no reason'}). Only exact names were matched.`, { to: 'debug' })
+  }
+  const fresh = takeNew([...byName, ...byModel], ATTACH_ENTRIES, ATTACH_CHARS)
+  const names = new Set(byName.map(e => e.path))
+  // The counts never hold up or break what is attached.
+  await count($, {
+    messages: 1,
+    withEntries: byName.length + byModel.length > 0 ? 1 : 0,
+    byName: fresh.filter(e => names.has(e.path)).length,
+    byModel: fresh.filter(e => !names.has(e.path)).length,
+  }).catch(() => undefined)
+
+  return fresh.length === 0 ? null : attachBlock(fresh, await today($), 'the message refers to them')
+}
+
+export const onPromptSubmit: Hook<'prompt.submit'> = async ($, e, next) => {
+  if (e.command !== undefined || e.isMeta || e.text.trim() === '' || !(await hasFolderSoon($))) return next(e)
+  const block = await entriesForMessage($, e.text).catch(() => null)
+
+  return next(block === null ? e : { ...e, context: [...(e.context ?? []), block] })
+}
+
+// The entry path a tool call reads, when it reads one in knowledge/.
+const readPath = (input: { file_path?: unknown }) => {
+  const m = typeof input.file_path === 'string' ? /(?:^|\/)knowledge\/((?:systems|environments|people|processes|decisions|open)\/[^/]+\.md)$/.exec(input.file_path) : null
+
+  return m?.[1]
+}
+
+export const onToolCall: Hook<'tool.call'> = async ($, e, next) => {
+  const r = await next(e)
+  if (e.agentId !== undefined || (r as { deny?: string }).deny !== undefined || !(await hasFolderSoon($))) return r
+  // Claude opening an entry itself: counted, and a miss when Forge had not attached it.
+  const opened = e.tool === 'Read' ? readPath(e as { file_path?: unknown }) : undefined
+  if (opened !== undefined) {
+    await count($, { opened: 1, openedAttached: attached.has(opened) ? 1 : 0 }).catch(() => undefined)
+    return r
+  }
+  const text = (r as { text?: unknown }).text
+  if (typeof text !== 'string' || text === '') return r
+  const fresh = takeNew(nameMatches(await readEntries($), text.slice(0, 50_000)), TOOL_ATTACH_ENTRIES, ATTACH_CHARS / 2)
+  if (fresh.length === 0) return r
+  await count($, { fromTools: fresh.length }).catch(() => undefined)
+
+  return { ...r, context: [...((r as { context?: readonly string[] }).context ?? []), attachBlock(fresh, await today($), 'this tool output names them')] } as typeof r
+}
+
+/** The hit counts as /forge check and the pane say them. */
+export function statsLines(s: ForgeKnowledgeStats): string[] {
+  if (s.messages === 0 && s.opened === 0) return ['No messages counted yet.']
+  const missed = s.opened - s.openedAttached
+
+  return [
+    `Since ${s.since}: ${s.withEntries} of ${s.messages} messages referred to entries. Forge attached ${s.byName} by name, ${s.byModel} by the model check and ${s.fromTools} from tool output.`,
+    `Claude opened entries ${s.opened} times, ${missed} of them not attached: ${missed === 0 ? 'no misses' : `${missed} possible ${missed === 1 ? 'miss' : 'misses'}`}.`,
+  ]
+}
+
+// ---------------------------------------------------------------- review and revert
+
+async function reviewKey($: Api): Promise<string> {
+  return `knowledge-reviewed:${await $.session.cwd().catch(() => '')}`
+}
+const isCommit = (arg: string) => /^[0-9a-f]{4,40}$/.test(arg)
+
+/** `/forge review`: captures since the last review; with a commit, its diff. */
+export async function reviewKnowledge($: Api, arg: string): Promise<string> {
+  if ((await repoState($)) !== 'own') return 'Forge: knowledge/ is not its own git repository, so there is no capture history. Run /forge init to start one.'
+  if (arg !== '') {
+    if (!isCommit(arg)) return `Forge: ${arg} is not a commit. Use a hash from /forge review.`
+    const show = await git($, ['show', '--format=%h %ad %s%n', '--date=format-local:%Y-%m-%d %H:%M', arg])
+    if (!show || show.exitCode !== 0) return `Forge: no commit ${arg} in knowledge/.`
+
+    return `Forge: capture ${arg}\n\`\`\`diff\n${clip(show.stdout.trimEnd(), 20_000)}\n\`\`\``
+  }
+  const since = (await $.store.get(await reviewKey($))) as string | undefined
+  const known = since ? await git($, ['cat-file', '-e', `${since}^{commit}`]) : null
+  const range = since && known?.exitCode === 0 ? [`${since}..HEAD`] : ['-n', '10']
+  const log = await git($, ['log', '--format=%h%x09%ad%x09%s', '--date=format-local:%m-%d %H:%M', ...range])
+  const head = await git($, ['rev-parse', 'HEAD'])
+  if (head?.exitCode === 0) await $.store.set(await reviewKey($), head.stdout.trim())
+  const rows = (log?.stdout ?? '').split('\n').filter(l => l.trim() !== '')
+  if (rows.length === 0) return 'Forge: no captures since your last review.'
+  const out = [
+    since && known?.exitCode === 0
+      ? `Forge: ${rows.length} ${rows.length === 1 ? 'change' : 'changes'} since your last review:`
+      : `Forge: the ${rows.length === 1 ? 'most recent change' : `${rows.length} most recent changes`}:`,
+  ]
+  for (const row of rows) {
+    const [hash = '', when = '', subject = ''] = row.split('\t')
+    const files = await git($, ['show', '--stat', '--format=', hash])
+    out.push(`- ${hash}  ${when}  ${subject.replace(/^chore: /, '')}`)
+    // A seed or a big capture touches many files: the first 6 stand for the rest.
+    const changed = (files?.stdout ?? '').split('\n').filter(l => l.includes('|'))
+    for (const f of changed.slice(0, 6)) out.push(`    ${f.trim()}`)
+    if (changed.length > 6) out.push(`    and ${changed.length - 6} more files`)
+  }
+  out.push('Run /forge review <commit> to see a change, or /forge revert <commit> to undo it.')
+
+  return out.join('\n')
+}
+
+/** `/forge revert <commit>`: undoes one capture as a new commit and rebuilds the index. */
+export async function revertKnowledge($: Api, arg: string): Promise<string> {
+  if (!isCommit(arg)) return 'Forge: give a commit from /forge review, such as /forge revert 1a2b3c4.'
+  if ((await repoState($)) !== 'own') return 'Forge: knowledge/ is not its own git repository, so Forge cannot revert there.'
+  const r = await git($, ['revert', '--no-edit', arg])
+  if (!r || r.exitCode !== 0) {
+    await git($, ['revert', '--abort'])
+    return `Forge: could not revert ${arg}: ${(r?.stderr ?? 'git did not run').trim().split('\n')[0]}. A later capture probably changed the same lines; edit the entry by hand instead.`
+  }
+  await writeIndex($)
+  await commitKnowledge($, 'chore: rebuild the knowledge index after a revert')
+  await refreshStatus($)
+
+  return `Forge: reverted ${arg} and rebuilt the index.`
+}
+
+/** The /forge subcommands for knowledge/; null for anything else, which opens the pane. */
+export async function knowledgeCommand($: Api, args: string): Promise<string | null> {
+  const [word = '', rest = ''] = args.trim().split(/\s+(.*)/s)
+  if (word === 'init') return initKnowledge($)
+  if (word === 'check') return checkKnowledge($)
+  if (word === 'review') return reviewKnowledge($, rest.trim())
+  if (word === 'revert') return revertKnowledge($, rest.trim())
+
+  return null
+}
 
 /** The pane's status, read while drawing. */
 export async function readKnowledge($: Api): Promise<ForgeKnowledgeStatus> {

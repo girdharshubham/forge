@@ -5,18 +5,20 @@ import type { Agent, Board, Ci, Meeting, Pr, Ref, RepoIssues, Status, Task } fro
 
 import {
   captureNow,
-  checkKnowledge,
   endKnowledge,
-  initKnowledge,
+  knowledgeCommand,
   onCaptureCommand,
   onCompact,
   onCompactFailed,
   onLoad,
   onLoadFailed,
   onPromptContext,
+  onPromptSubmit,
+  onToolCall,
   onTurnComplete,
   readKnowledge,
   startKnowledge,
+  statsLines,
 } from './knowledge'
 
 type Api = EngineInterface
@@ -1050,7 +1052,7 @@ export const register: Register = (on, options) => {
       // The computer's short name fits only its own zone.
       if (labelOption === '') TZ_LABEL = zoneOption === '' && computer.label !== '' ? computer.label : TZ
     }
-    await $.command.register({ name: 'forge', description: 'Open the Forge status board; /forge init sets up knowledge/ in this project, /forge check checks it' })
+    await $.command.register({ name: 'forge', description: 'Open the Forge status board; /forge init, check, review or revert work on knowledge/' })
     await $.command.register({ name: 'forge-refresh', description: 'Refresh the Forge status board now' })
     await $.command.register({ name: 'forge-demo', description: 'Show Forge with sample data, for screenshots; run again to go back' })
     $.clock.every(EVERY_MS, () => void refresh($))
@@ -1097,8 +1099,8 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: 'forge' }, async ($, e) => {
-    if (e.args.trim() === 'init') return { text: await initKnowledge($) }
-    if (e.args.trim() === 'check') return { text: await checkKnowledge($) }
+    const answer = await knowledgeCommand($, e.args)
+    if (answer !== null) return { text: answer }
     await openPane($, e.presentation?.columns ? share(e.presentation.columns) : undefined)
 
     return { text: 'Forge is open.' }
@@ -1361,6 +1363,12 @@ export const register: Register = (on, options) => {
               </Text>
             ))}
             {known.pending.length > 3 && <Text color={AMBER}>{`  +${known.pending.length - 3} more not captured`}</Text>}
+            {known.stats.messages + known.stats.opened > 0 &&
+              statsLines(known.stats).map(line => (
+                <Text color={FAINT} wrap="truncate-end">
+                  {fit(`  ${line}`, room)}
+                </Text>
+              ))}
             {known.activity !== '' && (
               <Text color={known.isFailed ? RED : GREEN} wrap="truncate-end">
                 {fit(`  ${known.activity}`, room)}
@@ -1487,6 +1495,8 @@ export const register: Register = (on, options) => {
   // capture before every compaction, swap and on request. Its session start and
   // end run inside Forge's own hooks above.
   on('prompt.context', onPromptContext)
+  on('prompt.submit', onPromptSubmit)
+  on('tool.call', onToolCall)
   on('turn.complete', onTurnComplete)
   on('session.compact', onCompact).catch(onCompactFailed)
   on('session.load', onLoad).catch(onLoadFailed)

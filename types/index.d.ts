@@ -40,6 +40,24 @@ export type ForgeKnowledgeStatus = {
   lastCapture: { atMs: number; notes: string[] } | null
   activity: string
   isFailed: boolean
+  stats: ForgeKnowledgeStats
+}
+
+/**
+ * How well entries reach the context, counted across sessions since `since`:
+ * messages, those that referred to entries, entries attached by name, by the
+ * model check and from tool output, and Claude's own reads of entries, with
+ * those that were already attached.
+ */
+export type ForgeKnowledgeStats = {
+  since: string
+  messages: number
+  withEntries: number
+  byName: number
+  byModel: number
+  fromTools: number
+  opened: number
+  openedAttached: number
 }
 
 declare module 'claude-code' {
