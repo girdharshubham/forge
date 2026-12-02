@@ -5,6 +5,7 @@ import type { Agent, Board, Ci, Meeting, Pr, Ref, RepoIssues, Status, Task } fro
 
 import {
   captureNow,
+  checkKnowledge,
   endKnowledge,
   initKnowledge,
   onCaptureCommand,
@@ -1049,7 +1050,7 @@ export const register: Register = (on, options) => {
       // The computer's short name fits only its own zone.
       if (labelOption === '') TZ_LABEL = zoneOption === '' && computer.label !== '' ? computer.label : TZ
     }
-    await $.command.register({ name: 'forge', description: 'Open the Forge status board; /forge init sets up knowledge/ in this project' })
+    await $.command.register({ name: 'forge', description: 'Open the Forge status board; /forge init sets up knowledge/ in this project, /forge check checks it' })
     await $.command.register({ name: 'forge-refresh', description: 'Refresh the Forge status board now' })
     await $.command.register({ name: 'forge-demo', description: 'Show Forge with sample data, for screenshots; run again to go back' })
     $.clock.every(EVERY_MS, () => void refresh($))
@@ -1097,6 +1098,7 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'forge' }, async ($, e) => {
     if (e.args.trim() === 'init') return { text: await initKnowledge($) }
+    if (e.args.trim() === 'check') return { text: await checkKnowledge($) }
     await openPane($, e.presentation?.columns ? share(e.presentation.columns) : undefined)
 
     return { text: 'Forge is open.' }

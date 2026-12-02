@@ -23,7 +23,9 @@ const TYPE_OF: Record<(typeof TYPES)[number], string> = {
 export const ATTEMPTS = 3
 // How much conversation and how much existing entry text one model call carries.
 export const CHUNK_CHARS = 300_000
-const ENTRIES_CHARS = 100_000
+export const ENTRIES_CHARS = 100_000
+// How much of INDEX.md goes into the context of every session.
+export const INDEX_CHARS = 40_000
 // How much of one tool input or tool result goes into the conversation text.
 const TOOL_INPUT_CHARS = 2_000
 const TOOL_RESULT_CHARS = 4_000
@@ -176,6 +178,56 @@ export function chunks(text: string, size = CHUNK_CHARS): string[] {
   return out
 }
 
+/** The entries the selection call named, in its order, while they fit in `budget` characters. */
+export function pickEntries(entries: readonly Entry[], paths: readonly string[], budget = ENTRIES_CHARS): Entry[] {
+  const byPath = new Map(entries.map(e => [e.path, e]))
+  const shown: Entry[] = []
+  let used = 0
+  for (const path of new Set(paths)) {
+    const e = byPath.get(path)
+    if (!e) continue
+    if (used + e.text.length > budget) break
+    shown.push(e)
+    used += e.text.length
+  }
+
+  return shown
+}
+
+/**
+ * INDEX.md cut to `budget` characters for the context: each type keeps the same
+ * share of its lines, and a line per type says how many more INDEX.md lists.
+ */
+export function capIndex(index: string, budget = INDEX_CHARS): string {
+  if (index.length <= budget) return index
+  const parts = index.split(/\n(?=## )/)
+  const head = parts[0] ?? ''
+  const sections = parts.slice(1).map(p => {
+    const [title = '', ...lines] = p.split('\n')
+    return { title, lines: lines.filter(l => l.trim() !== '') }
+  })
+  const total = sections.reduce((n, sec) => n + sec.lines.reduce((m, l) => m + l.length + 1, 0), 0)
+  // Room for the head, the titles and a closing line per type.
+  const room = Math.max(0, budget - head.length - sections.length * 120)
+  const share = total === 0 ? 0 : room / total
+  const out = [head.trimEnd()]
+  for (const sec of sections) {
+    const limit = share * sec.lines.reduce((m, l) => m + l.length + 1, 0)
+    const kept: string[] = []
+    let used = 0
+    for (const line of sec.lines) {
+      if (used + line.length + 1 > limit) break
+      kept.push(line)
+      used += line.length + 1
+    }
+    out.push('', sec.title, ...kept)
+    const rest = sec.lines.length - kept.length
+    if (rest > 0) out.push(`- ${rest} more in this type: see knowledge/INDEX.md.`)
+  }
+
+  return `${out.join('\n')}\n`
+}
+
 /** The entries one model call shows: all of them while they fit, else those the conversation names. */
 export function entriesFor(entries: readonly Entry[], conversation: string): Entry[] {
   const total = entries.reduce((n, e) => n + e.text.length, 0)
@@ -226,6 +278,105 @@ Rules:
 - To change an existing file, return its whole new text and keep its facts that still hold.
 - Return only files that change. Return no changes when the stretch holds no lasting facts about the project's world.
 - links names other files by their path without .md.`
+
+export const SELECT_SYSTEM = `You pick, from a project's knowledge index, the files a stretch of conversation may add to or change.
+
+List the path of every file whose thing the conversation talks about, by any name, most relevant first. Include files that new facts may contradict. List no path that is not in the index. When the conversation touches no file in the index, list none.`
+
+export const SELECT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['paths'],
+  properties: { paths: { type: 'array', items: { type: 'string' } } },
+}
+
+/** The user message of the selection call. */
+export function selectPrompt(index: string, conversation: string): string {
+  return ['The index:', index, '', '<conversation>', conversation, '</conversation>', '', 'Answer with JSON only: {"paths":["systems/orders-db.md"]}. Paths are as the index lists them.'].join('\n')
+}
+
+/** The selection call's paths; throws when the reply is not that shape. */
+export function parseSelect(text: string): string[] {
+  const body = text.trim().replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')
+  const data = JSON.parse(body) as { paths?: unknown }
+  if (!Array.isArray(data.paths)) throw new Error('the reply is not {paths}')
+
+  return data.paths.filter((p): p is string => typeof p === 'string')
+}
+
+/** What /forge check reports about the entries and the index, in plain lines. */
+export function checkReport(entries: readonly Entry[], index: string): string[] {
+  const indexLength = index.length
+  const total = entries.reduce((n, e) => n + e.text.length, 0)
+  const lines = [
+    `${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}, ${total} characters.`,
+    total > ENTRIES_CHARS
+      ? `Over ${ENTRIES_CHARS} characters: each capture first asks the model which entries it needs.`
+      : `Each capture sees every entry, up to ${ENTRIES_CHARS} characters.`,
+    indexLength > INDEX_CHARS
+      ? `INDEX.md is ${indexLength} characters. Sessions load ${INDEX_CHARS} of them, a share of each type, and read the file for the rest.`
+      : `INDEX.md is ${indexLength} characters. Sessions load all of it.`,
+  ]
+  // INDEX.md is generated, so an entry it does not list means it is out of date.
+  const listed = new Set([...index.matchAll(/^- ([a-z]+\/[^:\s]+\.md):/gm)].map(m => m[1]))
+  const unlisted = entries.filter(e => !listed.has(e.path)).length
+  if (unlisted > 0) lines.push(`INDEX.md does not list ${unlisted} of ${entries.length} entries. Run /forge init to rebuild it.`)
+  const problems: string[] = []
+  for (const e of entries) {
+    const problem = entryProblem({ path: e.path, content: e.text })
+    if (problem) problems.push(`${e.path}: ${problem}`)
+  }
+  const byName = new Map<string, string[]>()
+  for (const e of entries) {
+    const name = (frontmatter(e.text)?.name ?? '').toLowerCase()
+    if (name !== '') byName.set(name, [...(byName.get(name) ?? []), e.path])
+  }
+  for (const [name, paths] of byName) if (paths.length > 1) problems.push(`${name}: one name in ${paths.join(' and ')}`)
+  lines.push(...(problems.length === 0 ? ['No problems found.'] : [`${problems.length} ${problems.length === 1 ? 'problem' : 'problems'}:`, ...problems.map(p => `- ${p}`)]))
+
+  return lines
+}
+
+// The rules for entries, for whoever writes one by hand.
+export const README = `# Knowledge
+
+What is known about this project's world, one Markdown file per thing. Forge adds to it before each compaction and on /forge-capture. You can edit it by hand.
+
+## Folders
+
+| Folder | type | What goes in it |
+| --- | --- | --- |
+| systems/ | system | Things that exist: servers, clusters, databases, services, accounts. |
+| environments/ | environment | Dev, staging, prod and how they differ. |
+| people/ | person | People and roles: who owns, approves or answers what. |
+| processes/ | process | How things are done: releases, access requests, migrations, runbooks. |
+| decisions/ | decision | What was chosen, when, by whom and why. |
+| open/ | open | Open items: what is pending, on whom, and by when. |
+
+## An entry
+
+\`\`\`markdown
+---
+type: system
+name: orders-db
+summary: one line that says what the thing is
+links: [environments/prod, people/dba-on-call]
+source: where the facts came from, such as a session date, a doc or a command
+verified: YYYY-MM-DD
+---
+
+- One fact per bullet.
+\`\`\`
+
+## Rules
+
+- One file per thing, named after it in lower case with hyphens. A fact goes in its thing's file, never in a dated log.
+- type must match the folder. Forge skips a capture's change to a file whose type does not.
+- verified is the date a fact was last checked against the live system. Leave it empty until then.
+- No secrets, tokens or personal data such as a phone number. Name where a secret is kept instead.
+- INDEX.md is rebuilt from the frontmatter after each capture. Do not edit it by hand.
+- After editing by hand, run /forge check.
+`
 
 export const SCHEMA = {
   type: 'object',
@@ -347,6 +498,7 @@ export async function initKnowledge($: Api): Promise<string> {
   const files: [string, string][] = [
     [INDEX, renderIndex([])],
     [`${ROOT}/.gitignore`, '.pending.json\n'],
+    [`${ROOT}/README.md`, README],
     ...TYPES.map((t): [string, string] => [`${ROOT}/${t}/.gitkeep`, '']),
   ]
   const made: string[] = []
@@ -354,11 +506,52 @@ export async function initKnowledge($: Api): Promise<string> {
     const r = await $.fs.write(path, text, { ifVersion: 0 })
     if (r.isSet) made.push(path)
   }
+  // INDEX.md is generated: a run over entries written by hand rebuilds it.
+  const entries = await readEntries($)
+  const index = renderIndex(entries)
+  const before = await $.fs.read(INDEX).catch(() => '')
+  const isRebuilt = !made.includes(INDEX) && before !== index
+  if (isRebuilt) await $.fs.write(INDEX, index)
   await refreshStatus($)
+  const lines = [
+    made.length > 0
+      ? `Forge: created ${made.join(', ')}. The index loads at the start of each session and after each compaction or /clear.`
+      : isRebuilt
+        ? 'Forge: knowledge/ is already set up.'
+        : 'Forge: knowledge/ is already set up. No file changed.',
+  ]
+  if (isRebuilt) lines.push(`Rebuilt ${INDEX} from ${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}.`)
+  const state = await repoState($)
+  if (state === 'none') {
+    const r = await git($, ['init', '-q'])
+    if (r && r.exitCode === 0) {
+      await commitKnowledge($, 'chore: set up knowledge')
+      lines.push('Started a git repository in knowledge/. Each capture is committed there, so you can review and revert it.')
+    } else lines.push(`Could not start a git repository in knowledge/: ${(r?.stderr ?? 'git did not run').trim().split('\n')[0]}.`)
+  } else if (state === 'own') {
+    if (made.length > 0 || isRebuilt) await commitKnowledge($, 'chore: update the knowledge layout and index')
+    lines.push('knowledge/ is its own git repository. Each capture is committed there.')
+  } else if (state === 'parent') lines.push('knowledge/ is inside another git repository, so Forge does not commit captures. Commit them with that repository.')
+  else lines.push('git was not found, so captures are not committed.')
 
-  return made.length === 0
-    ? 'Forge: knowledge/ is already set up. Nothing changed.'
-    : `Forge: created ${made.join(', ')}. The index loads at the start of each session and after each compaction or /clear.`
+  return lines.join('\n')
+}
+
+/** `/forge check`: problems in the entries, their size against the limits, and the repository. */
+export async function checkKnowledge($: Api): Promise<string> {
+  if (!(await hasFolder($))) return 'Forge: this project has no knowledge/ folder. Run /forge init first.'
+  const index = await $.fs.read(INDEX).catch(() => '')
+  const lines = checkReport(await readEntries($), typeof index === 'string' ? index : '')
+  const state = await repoState($)
+  lines.push(
+    state === 'own'
+      ? 'Captures are committed in knowledge/.'
+      : state === 'parent'
+        ? 'knowledge/ is inside another repository. Forge does not commit captures.'
+        : 'knowledge/ is not in a git repository. Run /forge init to start one.',
+  )
+
+  return `Forge: ${lines.join('\n')}`
 }
 
 // ---------------------------------------------------------------- capture
@@ -377,6 +570,67 @@ async function writeIndex($: Api): Promise<void> {
   await $.fs.write(INDEX, renderIndex(await readEntries($)))
 }
 
+// The entries one capture call sees: all while they fit, else those a first,
+// low-effort call picks from the index. Where that call fails, those the
+// conversation names.
+async function chooseEntries($: Api, model: string, index: string, piece: string, entries: readonly Entry[], notes: string[]): Promise<Entry[]> {
+  if (entries.reduce((n, e) => n + e.text.length, 0) <= ENTRIES_CHARS) return [...entries]
+  const r = await $.model.complete({ model, effort: 'low', system: SELECT_SYSTEM, prompt: selectPrompt(index, piece), schema: SELECT_SCHEMA, maxTokens: 4_000 })
+  if (r.isAnswered) {
+    try {
+      return pickEntries(entries, parseSelect(r.text))
+    } catch {
+      // A reply of the wrong shape falls through to the name match.
+    }
+  }
+  notes.push('picked entries by name, because the selection call failed')
+
+  return entriesFor(entries, piece)
+}
+
+// ---------------------------------------------------------------- git
+
+let hasWarnedGit = false
+
+// Runs git in knowledge/; null where git could not run at all.
+async function git($: Api, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string } | null> {
+  const cwd = await $.session.cwd().catch(() => undefined)
+  if (cwd === undefined) return null
+
+  return $.process.run(['git', '-C', ROOT, ...args], { cwd, timeoutMs: 20_000 }).catch(() => null)
+}
+
+// Whether knowledge/ is its own repository, inside another one, in none, or git is missing.
+async function repoState($: Api): Promise<'own' | 'parent' | 'none' | 'no-git'> {
+  const r = await git($, ['rev-parse', '--show-prefix'])
+  if (!r) return 'no-git'
+  if (r.exitCode !== 0) return 'none'
+
+  return r.stdout.trim() === '' ? 'own' : 'parent'
+}
+
+// Commits everything in knowledge/ when it is its own repository. A failure is
+// logged once a session and never stops a capture.
+async function commitKnowledge($: Api, subject: string): Promise<void> {
+  if ((await repoState($)) !== 'own') return
+  const fail = (what: string, r: { stderr: string } | null) => {
+    if (hasWarnedGit) return
+    hasWarnedGit = true
+    $.ui.log(`Forge: could not ${what} in knowledge/: ${(r?.stderr ?? 'git did not run').trim().split('\n')[0]}. Captures go on without commits.`)
+  }
+  const add = await git($, ['add', '-A'])
+  if (!add || add.exitCode !== 0) return fail('stage the capture', add)
+  const staged = await git($, ['diff', '--cached', '--quiet'])
+  if (!staged || staged.exitCode === 0) return
+  const commit = await git($, ['commit', '-q', '-m', subject])
+  if (!commit || commit.exitCode !== 0) fail('commit the capture', commit)
+}
+
+// Queues a commit behind the captures, so a compaction never waits for git.
+function queueCommit($: Api, subject: string): void {
+  queue = queue.then(() => commitKnowledge($, subject)).catch(() => undefined)
+}
+
 // One capture of `conversation`: a model call per piece, each change checked,
 // masked and written only while its file stands as the call saw it. Throws on
 // any failure, so the caller can retry the whole capture.
@@ -387,7 +641,7 @@ async function captureOnce($: Api, conversation: string): Promise<string[]> {
   for (const piece of chunks(conversation)) {
     const entries = await readEntries($)
     const index = await $.fs.read(INDEX).catch(() => '')
-    const shown = entriesFor(entries, piece)
+    const shown = await chooseEntries($, model, typeof index === 'string' ? index : '', piece, entries, notes)
     const r = await $.model.complete({
       model,
       system: SYSTEM,
@@ -448,6 +702,7 @@ export async function captureWithRetries($: Api, conversation: string, where: st
         await update($, knowledge, s => ({ ...s, lastCapture: { atMs, notes } }))
         await setActivity($, '')
         await refreshStatus($)
+        queueCommit($, `chore: capture knowledge ${where}`)
 
         return { outcome: 'captured', notes }
       } catch (err) {
@@ -559,9 +814,13 @@ export const onPromptContext: Hook<'prompt.context'> = async ($, e, next) => {
   const r = await next(e)
   const index = await $.fs.read(INDEX).catch(() => '')
   if (typeof index !== 'string' || index.trim() === '') return r
-  const lead = 'This project keeps its knowledge in knowledge/. The index below lists one entry per line. Read an entry\'s file before you rely on it, when the work touches that thing.\n\n'
+  const shown = capIndex(index)
+  const lead =
+    shown === index
+      ? 'This project keeps its knowledge in knowledge/. The index below lists one entry per line. Read an entry\'s file before you rely on it, when the work touches that thing.\n\n'
+      : 'This project keeps its knowledge in knowledge/. The index below is cut to fit; knowledge/INDEX.md lists every entry. Read an entry\'s file before you rely on it, when the work touches that thing.\n\n'
 
-  return { blocks: [...r.blocks, { name: 'forgeKnowledge', text: lead + index }] }
+  return { blocks: [...r.blocks, { name: 'forgeKnowledge', text: lead + shown }] }
 }
 
 export const onTurnComplete: Hook<'turn.complete'> = async ($, e, next) => {

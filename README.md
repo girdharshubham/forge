@@ -64,3 +64,4 @@ Apache-2.0. See `LICENSE`.
 - Click the duck, or press `d`, and it shows you some lightsaber-fu.
 - `/forge init` sets up `knowledge/` in a project, with an index that every session loads. Before each compaction, `/clear`, resume, branch or rewind, Forge captures what the conversation established into it.
 - `/forge-capture`, or `k` in the pane, captures now.
+- `/forge check` reports problems in `knowledge/`: a `type` that does not match its folder, one name used twice, an index that is out of date, and the size against the limits. Where `knowledge/` is in no git repository, `/forge init` starts one and Forge commits each capture there.

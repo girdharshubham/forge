@@ -1,6 +1,6 @@
 # Knowledge layer
 
-Status: first slice built (`/forge init`, index loading, capture and failure handling). Not yet tried on a real project.
+Status: built and released in Forge 0.3.0 (the first slice) and 0.4.0 (scale, git history and `/forge check`). In evaluation on a real project.
 
 ## Problem
 
@@ -27,7 +27,8 @@ The facts that matter belong to the project, not the session: a client's systems
 
 ```
 <project>/knowledge/
-  INDEX.md            one line per entry; the only file loaded automatically
+  INDEX.md            one line per entry; the only file loaded automatically; generated
+  README.md           the rules for entries, for whoever writes one by hand
   systems/            things that exist: servers, clusters, databases, services, accounts
   environments/       dev, staging, prod and how they differ
   people/             people and roles: who owns, approves or answers what
@@ -37,6 +38,12 @@ The facts that matter belong to the project, not the session: a client's systems
 ```
 
 Each type starts small. New types are added when real use needs them.
+
+`INDEX.md` is generated from the entries' frontmatter. Every capture rebuilds it, and so does every run of `/forge init`, so entries written by hand get listed too. `/forge init` never changes any other file that exists.
+
+Where `knowledge/` is in no git repository, `/forge init` starts one there and commits the layout. Forge then commits after each capture, with a subject such as `chore: capture knowledge before this compaction`, so each capture can be reviewed with `git diff` and reverted on its own. The commit runs behind the capture, so a compaction never waits for git. A commit that fails, for example because git has no name and email, is logged once a session, and the captures go on. Where `knowledge/` is inside another repository, Forge commits nothing and leaves that to you.
+
+`/forge check` reports the entry count and size against the limits below, entries whose `type` does not match their folder or whose frontmatter is missing, one name used by two entries, an `INDEX.md` that does not list every entry, and whether captures are committed.
 
 ### Entry format
 
@@ -69,6 +76,7 @@ Rules:
 - Forge adds `INDEX.md` to the context blocks that the first user message carries, through a `prompt.context` hook. The engine recomputes these blocks after every compaction and `/clear`, so the index is always back in the context. It is short: one line per entry, with its summary.
 - Claude reads a full entry when the work touches that thing.
 - Nothing else loads automatically, so the layer stays cheap as it grows.
+- The index in the context stops at 40,000 characters, about 10,000 tokens. Past that, each type keeps the same share of its lines, a line per type says how many more `INDEX.md` lists, and the block says that `INDEX.md` has every entry. The file itself stays complete.
 
 ### Capture
 
@@ -86,7 +94,7 @@ Capture points:
 
 Session end cannot capture: one wall-clock bound of 1.5 seconds covers every `session.end` hook and its `$` calls, so no model call finishes there.
 
-The extraction is a `$.model.complete` call with the session's model over the stretch, as plain text, in pieces of at most 300,000 characters. Each call carries the index and the current text of the entries it may change. It does not use `$.model.fork`: a fork sends the main thread's whole last request again with the question after it, which does not fit when the context is full.
+The extraction is a `$.model.complete` call with the session's model over the stretch, as plain text, in pieces of at most 300,000 characters. Each call carries the index and the current text of the entries it may change. While all entries together fit in 100,000 characters, a call sees every entry. Past that, a first call at low effort is given the index and the stretch, and lists the paths of the entries the stretch talks about, by any name. The capture call then sees those entries, up to 100,000 characters. Where the first call fails, the capture falls back to the entries whose name the stretch contains, and says so. It does not use `$.model.fork`: a fork sends the main thread's whole last request again with the question after it, which does not fit when the context is full.
 
 Each change the model returns is checked before it is written:
 

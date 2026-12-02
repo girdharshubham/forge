@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { chunks, entryProblem, isEntryPath, parseReply, renderIndex, transcriptText } from './knowledge'
+import { capIndex, checkReport, chunks, ENTRIES_CHARS, entryProblem, INDEX_CHARS, isEntryPath, parseReply, parseSelect, pickEntries, renderIndex, transcriptText } from './knowledge'
 
 const DAY = '2026-10-23'
 const NOW = Date.parse(`${DAY}T12:00:00Z`)
@@ -77,6 +77,7 @@ type Reply = string | Error | (() => string)
 function engine(on: any, files: Map<string, File>, replies: Reply[], seen: { prompts: string[]; logs: string[]; order: string[]; asks: string[] }, answer?: string, now = NOW) {
   memoryFs(on, files)
   on('clock.now', () => ({ value: now }))
+  on('session.cwd', () => ({ value: '/work' }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('session.info', () => ({ value: { transcriptPath: TRANSCRIPT } }))
   on('session.messages', () => ({ value: ROWS }))
@@ -174,7 +175,7 @@ test('long text splits between paragraphs, and a fenced reply parses', () => {
 
 // ---------------------------------------------------------------- /forge init and loading
 
-test('/forge init creates the layout once and leaves an existing index alone', async ($, on) => {
+test('/forge init creates the layout once, and a second run rebuilds the index from the entries', async ($, on) => {
   const files = new Map<string, File>()
   engine(on, files, [], fresh())
   const first = await $.command.run({ command: 'forge', args: 'init' } as never)
@@ -182,11 +183,18 @@ test('/forge init creates the layout once and leaves an existing index alone', a
   for (const folder of ['systems', 'environments', 'people', 'processes', 'decisions', 'open']) expect(files.has(`knowledge/${folder}/.gitkeep`)).toBe(true)
   expect(files.get('knowledge/.gitignore')?.text).toBe('.pending.json\n')
   expect(files.get('knowledge/INDEX.md')?.text).toContain('No entries yet.')
+  expect(files.get('knowledge/README.md')?.text).toContain('type must match the folder')
 
-  files.set('knowledge/INDEX.md', { text: '# kept\n', version: 7 })
   const again = await $.command.run({ command: 'forge', args: 'init' } as never)
   expect((again as { text: string }).text).toContain('already set up')
-  expect(files.get('knowledge/INDEX.md')?.text).toBe('# kept\n')
+
+  // An entry written by hand: the next run lists it, and leaves the other files alone.
+  files.set('knowledge/systems/orders-db.md', { text: ORDERS_DB, version: 1 })
+  files.set('knowledge/README.md', { text: '# my own notes\n', version: 4 })
+  const rebuilt = await $.command.run({ command: 'forge', args: 'init' } as never)
+  expect((rebuilt as { text: string }).text).toContain('Rebuilt knowledge/INDEX.md from 1 entry.')
+  expect(files.get('knowledge/INDEX.md')?.text).toContain('- systems/orders-db.md: PostgreSQL 16 server')
+  expect(files.get('knowledge/README.md')?.text).toBe('# my own notes\n')
 })
 
 test('the index joins the first message context only where the project has one', async ($, on) => {
@@ -443,4 +451,188 @@ test('a pending stretch whose transcript is gone stays pending and the pane says
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
   expect(await ui.find({ type: 'Text', text: /Not captured: session ended, .*, its transcript could not be read/ })).toBeTruthy()
   await ui.unmount()
+})
+
+// ---------------------------------------------------------------- 0.4.0: scale, git and checks
+
+// A made-up entry of about `size` characters.
+const bigEntry = (folder: string, type: string, name: string, size = 4_000) => ({
+  path: `${folder}/${name}.md`,
+  text: `---\ntype: ${type}\nname: ${name}\nsummary: ${name} in the made-up example project\nlinks: []\nsource: test\nverified:\n---\n\n${'- A fact about it.\n'.repeat(Math.ceil(size / 18))}`,
+})
+
+test('the index in context keeps a share of every type when it is too long', () => {
+  const entries = [
+    ...Array.from({ length: 900 }, (_, i) => bigEntry('systems', 'system', `cluster-${i}`, 100)),
+    ...Array.from({ length: 300 }, (_, i) => bigEntry('people', 'person', `person-${i}`, 100)),
+  ]
+  const index = renderIndex(entries)
+  expect(index.length).toBeGreaterThan(INDEX_CHARS)
+  const capped = capIndex(index)
+  expect(capped.length).toBeLessThanOrEqual(INDEX_CHARS)
+  expect(capped).toContain('## systems')
+  expect(capped).toContain('## people')
+  expect(capped).toContain('- systems/cluster-0.md:')
+  expect(capped).toContain('- people/person-0.md:')
+  expect(capped).toMatch(/- \d+ more in this type: see knowledge\/INDEX.md./)
+  const short = renderIndex(entries.slice(0, 3))
+  expect(capIndex(short)).toBe(short)
+})
+
+test('a selection keeps its order, skips unknown paths and stops at the budget', () => {
+  const entries = [bigEntry('systems', 'system', 'a', 50), bigEntry('systems', 'system', 'b', 50), bigEntry('people', 'person', 'c', 50)]
+  expect(pickEntries(entries, ['people/c.md', 'systems/missing.md', 'systems/a.md']).map(e => e.path)).toEqual(['people/c.md', 'systems/a.md'])
+  expect(pickEntries(entries, ['systems/a.md', 'systems/b.md'], (entries[0]?.text.length ?? 0) + 1).map(e => e.path)).toEqual(['systems/a.md'])
+  expect(parseSelect('```json\n{"paths":["systems/a.md"]}\n```')).toEqual(['systems/a.md'])
+  expect(() => parseSelect('{"files":[]}')).toThrow()
+})
+
+test('the check report names wrong types, shared names and the size against the limits', () => {
+  const report = checkReport(
+    [
+      { path: 'systems/orders-db.md', text: ORDERS_DB },
+      { path: 'environments/orders-db.md', text: ORDERS_DB.replace('type: system', 'type: environment') },
+      { path: 'people/orders-db.md', text: ORDERS_DB },
+    ],
+    renderIndex([{ path: 'systems/orders-db.md', text: ORDERS_DB }]),
+  ).join('\n')
+  expect(report).toContain('INDEX.md does not list 2 of 3 entries. Run /forge init to rebuild it.')
+  expect(report).toContain('3 entries')
+  expect(report).toContain(`Each capture sees every entry, up to ${ENTRIES_CHARS} characters.`)
+  expect(report).toContain('people/orders-db.md: type is not person')
+  expect(report).toContain('orders-db: one name in systems/orders-db.md and environments/orders-db.md and people/orders-db.md')
+  const one = [{ path: 'systems/orders-db.md', text: ORDERS_DB }]
+  const clean = checkReport(one, renderIndex(one)).join('\n')
+  expect(clean).toContain('No problems found.')
+  expect(clean).not.toContain('does not list')
+})
+
+// git in knowledge/, played by the test: its repository state and the commits it made.
+function fakeGit(on: any, state: { prefix: string | null; commits: string[]; commitError?: string; isMissing?: boolean }) {
+  on('process.run', (_: unknown, e: { argv: readonly string[] }) => {
+    if (state.isMissing) return { deny: 'ENOENT: git' }
+    const args = e.argv.slice(3)
+    const ok = (stdout = '', exitCode = 0, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+    if (args[0] === 'rev-parse') return state.prefix === null ? ok('', 128, 'fatal: not a git repository') : ok(`${state.prefix}\n`)
+    if (args[0] === 'init') {
+      state.prefix = ''
+      return ok()
+    }
+    if (args[0] === 'add') return ok()
+    if (args[0] === 'diff') return ok('', 1)
+    if (args[0] === 'commit') {
+      if (state.commitError) return ok('', 128, state.commitError)
+      state.commits.push(args[args.indexOf('-m') + 1] ?? '')
+      return ok()
+    }
+
+    return ok('', 1, 'unexpected')
+  })
+}
+
+test('/forge init starts a repository in knowledge/, and each capture is committed there', async ($, on) => {
+  const files = new Map<string, File>()
+  const seen = fresh()
+  const repo = { prefix: null as string | null, commits: [] as string[] }
+  engine(on, files, [reply([{ path: 'systems/orders-db.md', content: ORDERS_DB }])], seen)
+  fakeGit(on, repo)
+  const out = await $.command.run({ command: 'forge', args: 'init' } as never)
+  expect((out as { text: string }).text).toContain('Started a git repository in knowledge/.')
+  expect(repo.commits).toEqual(['chore: set up knowledge'])
+
+  await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
+  await pause(50)
+  expect(seen.order).toContain('core')
+  expect(repo.commits).toEqual(['chore: set up knowledge', 'chore: capture knowledge before this compaction'])
+})
+
+test('inside another repository, Forge leaves commits to it', async ($, on) => {
+  const files = new Map<string, File>()
+  const repo = { prefix: 'knowledge/' as string | null, commits: [] as string[] }
+  engine(on, files, [reply([{ path: 'systems/orders-db.md', content: ORDERS_DB }])], fresh())
+  fakeGit(on, repo)
+  const out = await $.command.run({ command: 'forge', args: 'init' } as never)
+  expect((out as { text: string }).text).toContain('inside another git repository')
+  await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
+  await pause(50)
+  expect(repo.commits).toEqual([])
+})
+
+test('without git, init and captures still work', async ($, on) => {
+  const files = new Map<string, File>()
+  const repo = { prefix: null as string | null, commits: [] as string[], isMissing: true }
+  engine(on, files, [reply([{ path: 'systems/orders-db.md', content: ORDERS_DB }])], fresh())
+  fakeGit(on, repo)
+  const out = await $.command.run({ command: 'forge', args: 'init' } as never)
+  expect((out as { text: string }).text).toContain('git was not found')
+  await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
+  expect(files.get('knowledge/systems/orders-db.md')?.text).toBe(ORDERS_DB)
+})
+
+test('a commit that fails is logged once and the captures go on', async ($, on) => {
+  const files = initialised()
+  const seen = fresh()
+  const repo = { prefix: '' as string | null, commits: [] as string[], commitError: 'Author identity unknown\n*** Please tell me who you are.' }
+  engine(on, files, [reply([{ path: 'systems/orders-db.md', content: ORDERS_DB }]), reply([])], seen)
+  fakeGit(on, repo)
+  await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
+  await pause(50)
+  await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
+  await pause(50)
+  expect(seen.order).toEqual(['model', 'core', 'model', 'core'])
+  expect(seen.logs.filter(l => l.includes('could not commit the capture in knowledge/: Author identity unknown')).length).toBe(1)
+})
+
+test('past the limit, a first call picks the entries the capture sees', async ($, on) => {
+  const files = initialised()
+  const entries = Array.from({ length: 30 }, (_, i) => bigEntry('systems', 'system', `cluster-${i}`))
+  for (const e of entries) files.set(`knowledge/${e.path}`, { text: e.text, version: 1 })
+  files.set('knowledge/INDEX.md', { text: renderIndex(entries), version: 1 })
+  const seen = fresh()
+  engine(on, files, [JSON.stringify({ paths: ['systems/cluster-7.md'] }), reply([])], seen)
+  await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
+
+  expect(seen.prompts.length).toBe(2)
+  expect(seen.prompts[0]).toContain('The index:')
+  expect(seen.prompts[0]).toContain('It lives on orders-db')
+  expect(seen.prompts[1]).toContain('=== systems/cluster-7.md')
+  expect(seen.prompts[1]).not.toContain('=== systems/cluster-8.md')
+})
+
+test('when the selection call fails, the capture picks entries by name', async ($, on) => {
+  const files = initialised()
+  const entries = [...Array.from({ length: 30 }, (_, i) => bigEntry('systems', 'system', `cluster-${i}`)), bigEntry('systems', 'system', 'orders-db')]
+  for (const e of entries) files.set(`knowledge/${e.path}`, { text: e.text, version: 1 })
+  const seen = fresh()
+  engine(on, files, [new Error('overloaded'), reply([])], seen)
+  await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
+
+  expect(seen.prompts[1]).toContain('=== systems/orders-db.md')
+  expect(seen.prompts[1]).not.toContain('=== systems/cluster-3.md')
+  expect(seen.logs.some(l => l.includes('picked entries by name'))).toBe(true)
+})
+
+test('a long index is cut to fit the context, and says where the rest is', async ($, on) => {
+  const files = new Map<string, File>()
+  const entries = Array.from({ length: 1200 }, (_, i) => bigEntry('systems', 'system', `cluster-${i}`, 100))
+  files.set('knowledge/INDEX.md', { text: renderIndex(entries), version: 1 })
+  engine(on, files, [], fresh())
+  on('prompt.context', (_, e) => ({ blocks: e.blocks }))
+  const r = await $.prompt.context({ blocks: [] } as never)
+  const text = r.blocks.find(b => b.name === 'forgeKnowledge')?.text ?? ''
+  expect(text).toContain('cut to fit; knowledge/INDEX.md lists every entry')
+  expect(text.length).toBeLessThan(INDEX_CHARS + 400)
+})
+
+test('/forge check reports on the folder', async ($, on) => {
+  const files = initialised()
+  files.set('knowledge/systems/orders-db.md', { text: ORDERS_DB, version: 1 })
+  files.set('knowledge/people/orders-db.md', { text: ORDERS_DB, version: 1 })
+  const repo = { prefix: '' as string | null, commits: [] as string[] }
+  engine(on, files, [], fresh())
+  fakeGit(on, repo)
+  const out = (await $.command.run({ command: 'forge', args: 'check' } as never)) as { text: string }
+  expect(out.text).toContain('2 entries')
+  expect(out.text).toContain('people/orders-db.md: type is not person')
+  expect(out.text).toContain('Captures are committed in knowledge/.')
 })
