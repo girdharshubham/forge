@@ -3,6 +3,21 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Agent, Board, Ci, Meeting, Pr, Ref, RepoIssues, Status, Task } from '../types'
 
+import {
+  captureNow,
+  endKnowledge,
+  initKnowledge,
+  onCaptureCommand,
+  onCompact,
+  onCompactFailed,
+  onLoad,
+  onLoadFailed,
+  onPromptContext,
+  onTurnComplete,
+  readKnowledge,
+  startKnowledge,
+} from './knowledge'
+
 type Api = EngineInterface
 
 const PANE = 'forge'
@@ -1034,7 +1049,7 @@ export const register: Register = (on, options) => {
       // The computer's short name fits only its own zone.
       if (labelOption === '') TZ_LABEL = zoneOption === '' && computer.label !== '' ? computer.label : TZ
     }
-    await $.command.register({ name: 'forge', description: 'Open the Forge status board' })
+    await $.command.register({ name: 'forge', description: 'Open the Forge status board; /forge init sets up knowledge/ in this project' })
     await $.command.register({ name: 'forge-refresh', description: 'Refresh the Forge status board now' })
     await $.command.register({ name: 'forge-demo', description: 'Show Forge with sample data, for screenshots; run again to go back' })
     $.clock.every(EVERY_MS, () => void refresh($))
@@ -1067,11 +1082,13 @@ export const register: Register = (on, options) => {
     void pollSubagents($).catch(() => undefined)
     void refresh($)
     void openPane($)
+    await startKnowledge($, TZ)
 
     return next(e)
   })
 
   on('session.end', async ($, e, next) => {
+    await endKnowledge($)
     const ended = await next(e)
     if (e.reason === 'clear') $.clock.after(500, () => void restore($).catch(() => undefined))
 
@@ -1079,6 +1096,7 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: 'forge' }, async ($, e) => {
+    if (e.args.trim() === 'init') return { text: await initKnowledge($) }
     await openPane($, e.presentation?.columns ? share(e.presentation.columns) : undefined)
 
     return { text: 'Forge is open.' }
@@ -1124,6 +1142,7 @@ export const register: Register = (on, options) => {
     const nowRead = await read($, clock)
     const isGithubHidden = await read($, githubHidden)
     const fuStep = await read($, fu)
+    const known = await readKnowledge($)
     const props = e.props as { bodyColumns?: number }
     const width = Math.max(24, props.bodyColumns ?? e.viewport?.columns ?? 80)
     if (e.viewport?.isFullscreen && e.viewport.columns > 0) wantColumns = share(e.viewport.columns)
@@ -1309,6 +1328,51 @@ export const register: Register = (on, options) => {
             {fit(err, room)}
           </Text>
         ))}
+        {/* The project's knowledge/ folder; hidden in the demo, so no real entry shows in a screenshot. */}
+        {known.hasFolder && !isDemo && (
+          <Box flexDirection="column">
+            {header(`KNOWLEDGE (${known.entries} ${known.entries === 1 ? 'entry' : 'entries'})`)}
+            {known.entries === 0 && (
+              <Text color={FAINT} wrap="truncate-end">
+                {fit('No entries yet. A capture adds them before each compaction, or run /forge-capture.', room)}
+              </Text>
+            )}
+            {known.byType.length > 0 && (
+              <Text color={WHITE} wrap="truncate-end">
+                {fit(`  ${known.byType.map(t => `${t.type} ${t.count}`).join('  ')}`, room)}
+              </Text>
+            )}
+            {known.lastCapture && (
+              <Text color={FAINT} wrap="truncate-end">
+                {fit(`  Last capture ${hhmm(known.lastCapture.atMs)}${known.lastCapture.notes.length === 0 ? ': nothing changed' : ':'}`, room)}
+              </Text>
+            )}
+            {(known.lastCapture?.notes ?? []).slice(0, 3).map(note => (
+              <Text color={CYAN} wrap="truncate-end">
+                {fit(`    • ${note}`, room)}
+              </Text>
+            ))}
+            {(known.lastCapture?.notes.length ?? 0) > 3 && <Text color={FAINT}>{`    +${(known.lastCapture?.notes.length ?? 0) - 3} more`}</Text>}
+            {known.pending.slice(0, 3).map(p => (
+              <Text color={AMBER} wrap="truncate-end">
+                {fit(`  Not captured: ${p.reason}, ${localDate(p.atMs).toISOString().slice(5, 16).replace('T', ' ')}${p.isUnreadable ? ', its transcript could not be read' : ''}`, room)}
+              </Text>
+            ))}
+            {known.pending.length > 3 && <Text color={AMBER}>{`  +${known.pending.length - 3} more not captured`}</Text>}
+            {known.activity !== '' && (
+              <Text color={known.isFailed ? RED : GREEN} wrap="truncate-end">
+                {fit(`  ${known.activity}`, room)}
+              </Text>
+            )}
+            <Box>
+              <Text>{'  '}</Text>
+              <Button key="knowledge-capture" hotkey="k" plain onPress={() => void captureNow($)}>
+                <Text color={CYAN}>Capture now</Text>
+              </Button>
+              {known.pending.length > 0 && <Text color={FAINT}>{' also captures what is not captured above'}</Text>}
+            </Box>
+          </Box>
+        )}
 
         {header('SUBAGENTS')}
         {subs.length === 0 && <Text color={FAINT}>No subagents running in this session.</Text>}
@@ -1416,4 +1480,13 @@ export const register: Register = (on, options) => {
       </Box>
     )
   })
+
+  // The knowledge layer (hooks/knowledge.ts): the index in the context, and a
+  // capture before every compaction, swap and on request. Its session start and
+  // end run inside Forge's own hooks above.
+  on('prompt.context', onPromptContext)
+  on('turn.complete', onTurnComplete)
+  on('session.compact', onCompact).catch(onCompactFailed)
+  on('session.load', onLoad).catch(onLoadFailed)
+  on('command.run', { command: 'forge-capture' }, onCaptureCommand)
 }

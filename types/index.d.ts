@@ -27,8 +27,23 @@ export type Board = {
   calendarNote?: string
 }
 
+/**
+ * The knowledge folder as the pane shows it: whether the project has one, its
+ * entries in all and per type, the stretches left without a capture, the last
+ * capture's notes, and what a capture is doing (`isFailed` when it gave up).
+ */
+export type ForgeKnowledgeStatus = {
+  hasFolder: boolean
+  entries: number
+  byType: { type: string; count: number }[]
+  pending: { reason: string; atMs: number; isUnreadable: boolean }[]
+  lastCapture: { atMs: number; notes: string[] } | null
+  activity: string
+  isFailed: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    forge: { board: Shaped<Board>; subagents: Shaped<Agent[]>; now: Shaped<number>; githubHidden: Shaped<boolean>; fu: Shaped<number> }
+    forge: { board: Shaped<Board>; subagents: Shaped<Agent[]>; now: Shaped<number>; githubHidden: Shaped<boolean>; fu: Shaped<number>; knowledge: Shaped<ForgeKnowledgeStatus> }
   }
 }

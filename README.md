@@ -10,6 +10,7 @@ Forge is a Claude Code mod. It draws a status board in a pane beside the chat.
 - Schedule: today's meetings from Google Calendar, with a line for the current time.
 - Assigned to you: your assigned PRs, the issues you touched last, and issues closed lately.
 - GitHub: review requests, your open PRs with CI and review state, assigned issues, and merges from the last 14 days.
+- Knowledge: the project's knowledge/ folder, with entries per type, the last capture, and anything not captured yet. Shown in projects that ran /forge init.
 
 Forge refreshes every 15 minutes. It reads the subagents every 5 seconds. It shows a toast and a desktop notification when a review request arrives, CI fails on one of your PRs, a subagent finishes or fails, or a meeting starts in 5 minutes.
 
@@ -61,3 +62,5 @@ Apache-2.0. See `LICENSE`.
 - `/forge-demo` fills the pane with sample data, for screenshots and demos. Nothing real is read or shown while it is on. Run it again to go back.
 - In the pane, `r` refreshes and `g` hides or shows the GitHub section.
 - Click the duck, or press `d`, and it shows you some lightsaber-fu.
+- `/forge init` sets up `knowledge/` in a project, with an index that every session loads. Before each compaction, `/clear`, resume, branch or rewind, Forge captures what the conversation established into it.
+- `/forge-capture`, or `k` in the pane, captures now.
