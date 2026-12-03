@@ -1,6 +1,6 @@
 # Knowledge layer
 
-Status: built and released in Forge 0.3.0 (the first slice), 0.4.0 (scale, git history and `/forge check`) and 0.5.0 (entries attached to messages and tool output, grounded captures, review and revert). Since 0.6.0 every command is a `/forge` subcommand, and 0.7.0 syncs `knowledge/` between computers. In evaluation on a real project.
+Status: built and released in Forge 0.3.0 (the first slice), 0.4.0 (scale, git history and `/forge check`) and 0.5.0 (entries attached to messages and tool output, grounded captures, review and revert). Since 0.6.0 every command is a `/forge` subcommand, 0.7.0 syncs `knowledge/` between computers, and since 0.8.0 Forge is only the knowledge layer, with no pane. In evaluation on a real project.
 
 ## Problem
 
@@ -110,7 +110,7 @@ Failure handling:
 1. The compaction waits while the capture runs. There is no time limit on a capture that is still working.
 2. If a capture fails, Forge retries automatically, up to 3 attempts, and shows a notice for each one.
 3. If all 3 fail, Forge holds the compaction and asks you: retry again, or let it go ahead and capture that stretch later from the transcript with `/forge capture`. The context may be full at this point, so Forge never blocks without asking. Where there is no one to ask (a `-p` run) or you dismiss the question, the compaction goes ahead.
-4. A stretch that was compacted without a capture is recorded as pending, and the Forge pane shows it until it is captured. Pending stretches are byte ranges of the session's transcript, kept in `knowledge/.pending.json`, which `/forge init` adds to `knowledge/.gitignore`.
+4. A stretch that was compacted without a capture is recorded as pending, and `/forge check` lists it until it is captured. Pending stretches are byte ranges of the session's transcript, kept in `knowledge/.pending.json`, which `/forge init` adds to `knowledge/.gitignore`.
 5. A capture hook that throws or overruns its budget lets the compaction go ahead and records the stretch as pending.
 
 ### Bringing entries into the conversation
@@ -160,24 +160,22 @@ Captures, commits and syncs run one at a time under a lock. A hook that finds th
 
 ### Hit counts
 
-Forge counts, across sessions, in its store per project: messages, messages that referred to entries, entries attached by name, by the model check and from tool output, and Claude's own reads of entry files, with those that were already attached. A read of an entry Forge had not attached is a possible miss. `/forge check` and the pane show the counts.
+Forge counts, across sessions, in its store per project: messages, messages that referred to entries, entries attached by name, by the model check and from tool output, and Claude's own reads of entry files, with those that were already attached. A read of an entry Forge had not attached is a possible miss. `/forge check` shows the counts.
 
-### In the Forge pane
+### Status
 
-In a project with a `knowledge/` folder, the Forge pane has a `KNOWLEDGE` section above `SUBAGENTS`. It shows:
+Forge has no pane and no status line. Each capture, failure and sync problem writes a line in the transcript, and `/forge check` shows the rest:
 
-- the entry count, in all and per type;
-- the time of the last capture and what it changed, up to 3 lines;
-- each stretch not captured, with why and when, and whether its transcript could not be read;
-- what a capture is doing, or that it failed;
-- a "Capture now" button (hotkey `k`), which does what `/forge capture` does.
-
-The section is hidden in demo mode, so no real entry shows in a screenshot.
+- the entry count, the size against the limits, and problems in the entries;
+- each stretch not captured yet, with why and when, and whether its transcript could not be read;
+- the hit counts;
+- each peer and how its last sync went;
+- whether captures are committed.
 
 ### Staleness
 
 - An entry whose `verified` date is older than a set age, 30 days by default, counts as stale.
-- `INDEX.md` marks stale entries, and the Forge pane shows a count, so stale facts are re-checked instead of trusted.
+- Each attached entry carries a mark from its `verified` date, so Claude checks a stale fact against the live system instead of trusting it.
 
 ### Isolation
 

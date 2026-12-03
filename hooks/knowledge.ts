@@ -1,9 +1,8 @@
 // The knowledge layer: the project's knowledge/ folder, its index in the context,
 // and captures that turn a stretch of conversation into entries before it is lost.
-import { atom, read, update } from 'claude-code'
 import type { CatchHandler, EngineInterface, Hook, SessionMessage } from 'claude-code'
 
-import type { ForgeKnowledgeStats, ForgeKnowledgeStatus, ForgePeerStatus } from '../types'
+import type { ForgeKnowledgeStats, ForgePeerStatus } from '../types'
 
 type Api = EngineInterface
 
@@ -50,8 +49,6 @@ export type Entry = { path: string; text: string; version?: number }
 export type Stretch = { transcriptPath: string; fromByte: number; toByte: number; reason: string; at: string }
 
 const NO_STATS: ForgeKnowledgeStats = { since: '', messages: 0, withEntries: 0, byName: 0, byModel: 0, fromTools: 0, opened: 0, openedAttached: 0 }
-const NO_STATUS: ForgeKnowledgeStatus = { hasFolder: false, entries: 0, byType: [], pending: [], lastCapture: null, activity: '', isFailed: false, stats: NO_STATS, peers: [] }
-export const knowledge = atom({ plugin: 'forge', key: 'knowledge' } as const, NO_STATUS, { shape: 'knowledge-1' })
 
 // Where the last capture ended: the newest row then, and the transcript's size then.
 // Module state, so a reload of the mod starts over from the next capture.
@@ -653,20 +650,6 @@ async function editPending($: Api, edit: (s: Stretch[]) => Stretch[]): Promise<v
   throw new Error('the pending list changed twice while Forge wrote it')
 }
 
-async function refreshStatus($: Api): Promise<void> {
-  const isThere = await hasFolder($)
-  const entries = isThere ? await readEntries($) : []
-  const byType = TYPES.map(type => ({ type, count: entries.filter(e => e.path.startsWith(`${type}/`)).length })).filter(t => t.count > 0)
-  const pending = isThere ? (await readPending($)).stretches.map(s => ({ reason: s.reason, atMs: Date.parse(s.at), isUnreadable: unreadable.has(stretchKey(s)) })) : []
-  const stats = ((await $.store.get(await statsKey($)).catch(() => undefined)) as ForgeKnowledgeStats | undefined) ?? NO_STATS
-  await update($, knowledge, s => ({ ...s, hasFolder: isThere, entries: entries.length, byType, pending, stats }))
-}
-
-// What the pane says a capture is doing: empty when idle.
-async function setActivity($: Api, activity: string, isFailed = false): Promise<void> {
-  await update($, knowledge, s => ({ ...s, activity, isFailed }))
-}
-
 /** `/forge init`: the folder layout and an empty index; files that exist stay as they are. */
 export async function initKnowledge($: Api): Promise<string> {
   const files: [string, string][] = [
@@ -688,7 +671,6 @@ export async function initKnowledge($: Api): Promise<string> {
   const before = await $.fs.read(INDEX).catch(() => '')
   const isRebuilt = !made.includes(INDEX) && before !== index
   if (isRebuilt) await $.fs.write(INDEX, index)
-  await refreshStatus($)
   const lines = [
     made.length > 0
       ? `Forge: created ${made.join(', ')}. The index loads at the start of each session and after each compaction or /clear.`
@@ -713,11 +695,27 @@ export async function initKnowledge($: Api): Promise<string> {
   return lines.join('\n')
 }
 
+// The stretches not captured yet, as /forge check lists them.
+async function pendingLines($: Api): Promise<string[]> {
+  const { stretches } = await readPending($)
+  if (stretches.length === 0) return ['Everything is captured.']
+  const when = async (at: string) => {
+    const ms = Date.parse(at)
+    return Number.isNaN(ms) ? at : `${(await today($)) === new Date(ms).toISOString().slice(0, 10) ? '' : `${new Date(ms).toISOString().slice(5, 10)} `}${await clockText($, ms)}`
+  }
+
+  return [
+    `${stretches.length} ${stretches.length === 1 ? 'stretch is' : 'stretches are'} not captured yet. /forge capture captures ${stretches.length === 1 ? 'it' : 'them'}:`,
+    ...(await Promise.all(stretches.map(async st => `- ${st.reason}, ${await when(st.at)}${unreadable.has(stretchKey(st)) ? ', its transcript could not be read' : ''}`))),
+  ]
+}
+
 /** `/forge check`: problems in the entries, their size against the limits, and the repository. */
 export async function checkKnowledge($: Api): Promise<string> {
   if (!(await hasFolder($))) return 'Forge: this project has no knowledge/ folder. Run /forge init first.'
   const index = await $.fs.read(INDEX).catch(() => '')
   const lines = checkReport(await readEntries($), typeof index === 'string' ? index : '')
+  lines.push(...(await pendingLines($)))
   const stats = (await $.store.get(await statsKey($))) as ForgeKnowledgeStats | undefined
   lines.push(...statsLines(stats ?? NO_STATS))
   lines.push(...(await peerLines($)))
@@ -912,22 +910,16 @@ export async function captureWithRetries($: Api, conversation: string, where: st
   await locked($, () => syncAll($, { push: false, isAuto: true })).catch(() => undefined)
   for (;;) {
     for (let n = 1; n <= ATTEMPTS; n++) {
-      await setActivity($, `Capturing ${where}, attempt ${n} of ${ATTEMPTS}.`)
       try {
         const notes = await locked($, () => captureOnce($, conversation))
         $.ui.log(`Forge: captured knowledge ${where}. ${notes.length === 0 ? 'Nothing changed.' : notes.join('; ')}`)
-        const atMs = await $.clock.now()
-        await update($, knowledge, s => ({ ...s, lastCapture: { atMs, notes } }))
-        await setActivity($, '')
-        await refreshStatus($)
-        queueCommit($, `chore: capture knowledge ${where}`, stretch)
+              queueCommit($, `chore: capture knowledge ${where}`, stretch)
 
         return { outcome: 'captured', notes }
       } catch (err) {
         $.ui.log(`Forge: the knowledge capture ${where} failed, attempt ${n} of ${ATTEMPTS}: ${message(err)}.${n < ATTEMPTS ? ' Retrying.' : ''}`)
       }
     }
-    await setActivity($, `The capture ${where} failed ${ATTEMPTS} times.`, true)
     if (!canAsk) return { outcome: 'pending', notes: [] }
     // No one to ask (a -p run) or a dismissed question means the compaction goes ahead.
     const answer = await $.ui
@@ -977,7 +969,6 @@ async function pend($: Api, reason: string): Promise<void> {
   markTranscript = transcriptPath
   markByte = size
   turnsSinceCapture = 0
-  await refreshStatus($)
 }
 
 async function readStretch($: Api, s: Stretch): Promise<string> {
@@ -999,7 +990,7 @@ export async function capturePending($: Api): Promise<string[]> {
   for (const s of stretches) {
     const text = await readStretch($, s).catch(() => undefined)
     if (text === undefined) {
-      // A transcript Claude Code has since deleted: the stretch stays pending and the pane says why.
+      // A transcript Claude Code has since deleted: the stretch stays pending and /forge check says why.
       out.push(`could not read the transcript for the stretch from ${s.at}`)
       unreadable.add(stretchKey(s))
       continue
@@ -1010,20 +1001,18 @@ export async function capturePending($: Api): Promise<string[]> {
       out.push(...notes)
     } else out.push(`the stretch from ${s.at} is still pending`)
   }
-  await refreshStatus($)
 
   return out
 }
 
 // ---------------------------------------------------------------- hooks
 
-/** Called from Forge's session.start hook with its time zone: the command, the mark and the pane's status. */
+/** Called from Forge's session.start hook with its time zone: the mark, then a sync and the stretches left pending. */
 export async function startKnowledge($: Api, timeZone: string): Promise<void> {
   zone = timeZone
   attached.clear()
   if (!(await hasFolder($))) return
   await setMark($).catch(() => undefined)
-  await refreshStatus($)
   // What the peers have comes first, then stretches an earlier session left, both in the background.
   void locked($, () => syncAll($, { isAuto: true }))
     .catch(() => undefined)
@@ -1108,7 +1097,7 @@ export async function endKnowledge($: Api): Promise<void> {
   if (turnsSinceCapture > 0 && (await hasFolder($))) await pend($, 'session ended').catch(() => undefined)
 }
 
-/** A capture now, of pending stretches and then this conversation: /forge capture and the pane's button. */
+/** A capture now, of pending stretches and then this conversation: /forge capture. */
 export async function captureNow($: Api): Promise<string> {
   if (!(await hasFolder($))) return 'Forge: this project has no knowledge/ folder. Run /forge init first.'
   const fromPending = await capturePending($)
@@ -1144,7 +1133,7 @@ async function statsKey($: Api): Promise<string> {
   return `knowledge-stats:${await $.session.cwd().catch(() => '')}`
 }
 
-// Adds to the counts kept across sessions, and shows them in the pane.
+// Adds to the counts kept across sessions, which /forge check shows.
 async function count($: Api, add: Partial<Omit<ForgeKnowledgeStats, 'since'>>): Promise<void> {
   const key = await statsKey($)
   for (let i = 0; i < 3; i++) {
@@ -1153,10 +1142,7 @@ async function count($: Api, add: Partial<Omit<ForgeKnowledgeStats, 'since'>>): 
     const next: ForgeKnowledgeStats = { ...was }
     for (const [k, v] of Object.entries(add) as [keyof Omit<ForgeKnowledgeStats, 'since'>, number][]) next[k] = (was[k] ?? 0) + v
     const r = await $.store.set(key, next, { ifVersion: held.version })
-    if (r.isSet) {
-      await update($, knowledge, s => ({ ...s, stats: next }))
-      return
-    }
+    if (r.isSet) return
   }
 }
 
@@ -1250,7 +1236,7 @@ export const onToolCall: Hook<'tool.call'> = async ($, e, next) => {
   return { ...r, context: [...((r as { context?: readonly string[] }).context ?? []), attachBlock(fresh, await today($), 'this tool output names them')] } as typeof r
 }
 
-/** The hit counts as /forge check and the pane say them. */
+/** The hit counts as /forge check says them. */
 export function statsLines(s: ForgeKnowledgeStats): string[] {
   if (s.messages === 0 && s.opened === 0) return ['No messages counted yet.']
   const missed = s.opened - s.openedAttached
@@ -1316,12 +1302,11 @@ export async function revertKnowledge($: Api, arg: string): Promise<string> {
   }
   await writeIndex($)
   await commitKnowledge($, 'chore: rebuild the knowledge index after a revert')
-  await refreshStatus($)
 
   return `Forge: reverted ${arg} and rebuilt the index.`
 }
 
-/** The /forge subcommands for knowledge/; null for anything else, which opens the pane. */
+/** The /forge subcommands for knowledge/; null for a word it does not know. */
 export async function knowledgeCommand($: Api, args: string): Promise<string | null> {
   const [word = '', rest = ''] = args.trim().split(/\s+(.*)/s)
   if (word === 'init') return initKnowledge($)
@@ -1539,9 +1524,8 @@ async function replayOnto($: Api, ref: string): Promise<'replayed' | 'conflict'>
   return 'replayed'
 }
 
-async function setPeer($: Api, status: ForgePeerStatus): Promise<void> {
+async function setPeer(_: Api, status: ForgePeerStatus): Promise<void> {
   peerStatus.set(status.name, status)
-  await update($, knowledge, s => ({ ...s, peers: [...peerStatus.values()].sort((a, b) => a.name.localeCompare(b.name)) }))
 }
 
 // One peer: fetch and merge its branch, then hand it this computer's commits on a side branch.
@@ -1599,12 +1583,11 @@ async function syncAll($: Api, how: { fetch?: boolean; push?: boolean; isAuto?: 
       out.push(peerStatus.get(name) as ForgePeerStatus)
     }
   }
-  if (names.length > 0 || sides.length > 0) await refreshStatus($)
 
   return out
 }
 
-/** One line per peer, as /forge check, /forge sync and the pane say it. */
+/** One line per peer, as /forge check and /forge sync say it. */
 export function peerLine(p: ForgePeerStatus, hhmm: string): string {
   if (p.state === 'synced') return `${p.name}: synced at ${hhmm}.`
   if (p.state === 'unreachable') return `${p.name}: not reachable at ${hhmm} (${p.detail}). Forge tries again at the next sync.`
@@ -1644,7 +1627,6 @@ async function clonePeer($: Api, url: string, name: string): Promise<string> {
   const branch = await gitText($, ['rev-parse', '--abbrev-ref', 'HEAD'])
   if (branch !== '') await git($, ['config', `remote.${name}.forgebranch`, branch])
   await writeIndex($)
-  await refreshStatus($)
   const entries = (await readEntries($)).length
 
   return `Forge: copied knowledge/ from ${name}, with its history: ${entries} ${entries === 1 ? 'entry' : 'entries'}. Forge keeps the two in sync from now on.`
@@ -1677,7 +1659,6 @@ export async function syncCommand($: Api, args: string): Promise<string> {
     if (!(await peers($)).includes(name)) return `Forge: there is no peer named ${name}.`
     await git($, ['remote', 'remove', name])
     peerStatus.delete(name)
-    await update($, knowledge, s => ({ ...s, peers: s.peers.filter(p => p.name !== name) }))
 
     return `Forge: removed ${name}. Its copy of knowledge/ stays as it is.`
   }
@@ -1689,9 +1670,4 @@ export async function syncCommand($: Api, args: string): Promise<string> {
   const lines = await Promise.all(all.map(async p => peerLine(p, await clockText($, p.atMs))))
 
   return `Forge: ${lines.join('\n')}`
-}
-
-/** The pane's status, read while drawing. */
-export async function readKnowledge($: Api): Promise<ForgeKnowledgeStatus> {
-  return read($, knowledge)
 }

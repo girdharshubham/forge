@@ -384,73 +384,49 @@ test('/forge capture captures a pending stretch from its transcript and clears i
 
 // What Forge's own session start reads, answered so the test stays offline.
 function startQuietly(on: any) {
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.status', () => ({ value: undefined }))
-  on('clock.every', () => ({ deny: 'no timers in the test' }))
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'offline', isStdoutTruncated: false, isStderrTruncated: false } }))
 }
 
-const PANE = {
-  plugin: 'forge',
-  component: 'Pane',
-  requestId: 'forge',
-  props: { title: 'Forge', isFocused: false, bodyColumns: 140, placement: 'dock', scroll: { offset: 0, bodyRows: 80 }, view: {} },
-} as const
-
-test('the pane draws the knowledge section on every surface', async ($, on) => {
+test('/forge check lists what is not captured yet, and a stretch whose transcript is gone', async ($, on) => {
   const files = initialised()
   files.set('knowledge/systems/orders-db.md', { text: ORDERS_DB, version: 1 })
   const line = `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'The orders-db backups run nightly.' } })}\n`
   files.set(TRANSCRIPT, { text: line, version: 1 })
-  files.set('knowledge/.pending.json', { text: JSON.stringify({ stretches: [{ transcriptPath: TRANSCRIPT, fromByte: 0, toByte: line.length, reason: 'session ended', at: `${DAY}T10:00:00.000Z` }] }), version: 1 })
-  // The pending stretch is captured in the background at start, and fails here.
+  files.set('knowledge/.pending.json', {
+    text: JSON.stringify({
+      stretches: [
+        { transcriptPath: TRANSCRIPT, fromByte: 0, toByte: line.length, reason: 'session ended', at: `${DAY}T10:00:00.000Z` },
+        { transcriptPath: '/transcripts/deleted.jsonl', fromByte: 0, toByte: 10, reason: 'compacted without a capture', at: `${DAY}T11:00:00.000Z` },
+      ],
+    }),
+    version: 1,
+  })
+  // At start the stretches are captured in the background: the first fails 3 times here, the second cannot be read.
   engine(on, files, [new Error('offline'), new Error('offline'), new Error('offline')], fresh())
   startQuietly(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
   await pause(100)
 
-  for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface } as never)
-    expect(await ui.find({ type: 'Text', text: /KNOWLEDGE/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /1 entry/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /systems 1/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /Not captured: session ended/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /failed 3 times/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: 'Capture now' })).toBeTruthy()
-    await ui.unmount()
-  }
+  const out = (await $.command.run({ command: 'forge', args: 'check' } as never)) as { text: string }
+  expect(out.text).toContain('1 entry')
+  expect(out.text).toContain('2 stretches are not captured yet. /forge capture captures them:')
+  expect(out.text).toMatch(/- session ended, [^\n]*\n/)
+  expect(out.text).toMatch(/- compacted without a capture, [^\n]*, its transcript could not be read/)
 })
 
-test('Capture now captures the conversation and lists what changed', async ($, on) => {
+test('/forge capture captures this conversation and lists what changed', async ($, on) => {
   const files = initialised()
   const seen = fresh()
   engine(on, files, [reply([{ path: 'systems/orders-db.md', content: ORDERS_DB }], ['added systems/orders-db.md'])], seen)
-  startQuietly(on)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
-  await pause(50)
+  const out = (await $.command.run({ command: 'forge', args: 'capture' } as never)) as { text: string }
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
-  expect(await ui.find({ type: 'Text', text: /No entries yet/ })).toBeTruthy()
-  await ui.press({ key: 'knowledge-capture' })
   expect(seen.prompts[0]).toContain('It lives on orders-db')
   expect(files.get('knowledge/systems/orders-db.md')?.text).toBe(ORDERS_DB)
-  expect(await ui.find({ type: 'Text', text: /Last capture/ })).toBeTruthy()
-  expect(await ui.find({ type: 'Text', text: /added systems\/orders-db\.md/ })).toBeTruthy()
-  expect(await ui.find({ type: 'Text', text: /systems 1/ })).toBeTruthy()
-  await ui.unmount()
+  expect(out.text).toContain('- added systems/orders-db.md')
 })
 
-test('a project without knowledge/ draws no knowledge section', async ($, on) => {
-  engine(on, new Map(), [], fresh())
-  startQuietly(on)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
-  expect(await ui.find({ type: 'Text', text: /KNOWLEDGE/ })).toBeFalsy()
-  await ui.unmount()
-})
-
-test('a capture dates entries in your time zone, not in UTC', { options: { timeZone: 'Asia/Kolkata', timeZoneLabel: 'IST' } }, async ($, on) => {
+test('a capture dates entries in your time zone, not in UTC', { options: { timeZone: 'Asia/Kolkata' } }, async ($, on) => {
   const files = initialised()
   const seen = fresh()
   // 20:00 UTC on the 23rd is already the 24th in Kolkata.
@@ -460,21 +436,6 @@ test('a capture dates entries in your time zone, not in UTC', { options: { timeZ
   await $.session.compact({ trigger: 'manual', messages: ROWS } as never)
 
   expect(seen.prompts.at(-1)).toContain('Today is 2026-10-24.')
-})
-
-test('a pending stretch whose transcript is gone stays pending and the pane says why', async ($, on) => {
-  const files = initialised()
-  files.set('knowledge/.pending.json', { text: JSON.stringify({ stretches: [{ transcriptPath: '/transcripts/deleted.jsonl', fromByte: 0, toByte: 10, reason: 'session ended', at: `${DAY}T10:00:00.000Z` }] }), version: 1 })
-  const seen = fresh()
-  engine(on, files, [], seen)
-  startQuietly(on)
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true } as never)
-  await pause(50)
-
-  expect(seen.prompts.length).toBe(0)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
-  expect(await ui.find({ type: 'Text', text: /Not captured: session ended, .*, its transcript could not be read/ })).toBeTruthy()
-  await ui.unmount()
 })
 
 // ---------------------------------------------------------------- 0.4.0: scale, git and checks
