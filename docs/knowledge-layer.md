@@ -1,6 +1,6 @@
 # Knowledge layer
 
-Status: built and released in Forge 0.3.0 (the first slice), 0.4.0 (scale, git history and `/forge check`) and 0.5.0 (entries attached to messages and tool output, grounded captures, review and revert). Since 0.6.0 every command is a `/forge` subcommand. In evaluation on a real project.
+Status: built and released in Forge 0.3.0 (the first slice), 0.4.0 (scale, git history and `/forge check`) and 0.5.0 (entries attached to messages and tool output, grounded captures, review and revert). Since 0.6.0 every command is a `/forge` subcommand, and 0.7.0 syncs `knowledge/` between computers. In evaluation on a real project.
 
 ## Problem
 
@@ -139,6 +139,24 @@ The capture's notes in the transcript list each dropped or kept fact.
 ### Review and revert
 
 Where `knowledge/` is its own repository, `/forge review` lists the commits since your last review, with the files each changed, and `/forge review <commit>` shows one. `/forge revert <commit>` runs `git revert`, then rebuilds the index and commits it. A revert that conflicts is aborted, and Forge says so. Arguments must be commit hashes, so no other text reaches git.
+
+### Sync between computers
+
+Every computer keeps a full copy of `knowledge/` and its git history; there is no hub. The peers are the git remotes of `knowledge/`, added with `/forge sync add`, which accepts `user@host:/path` or an absolute path and nothing else. On a project with no `knowledge/`, it clones the peer.
+
+A sync, at session start, before and after each capture and on `/forge sync`, does this for each peer:
+
+1. `git fetch`, with SSH in batch mode and a 5-second connect timeout. A peer that fails is left alone by the automatic syncs for 60 seconds.
+2. Merge the peer's branch. A first merge of two folders set up on their own allows unrelated histories.
+3. `git push --force` this computer's branch to `forge/from-<name>` on the peer. The peer merges that branch at its next sync, so SSH in one direction is enough.
+
+After a merge, `INDEX.md` is rebuilt and committed. A conflict only in files Forge writes (`INDEX.md`, `README.md`, `.gitignore`, `.gitkeep`) takes the peer's copy. Any other conflict:
+
+- Every capture commit carries a `Forge-Stretch:` trailer with its transcript and byte range.
+- If all of this computer's unsynced commits are captures whose transcripts still exist, or commits that only regenerate files, Forge records those stretches as pending, keeps a ref `refs/forge/before-sync-<time>` to the old commits, resets to the peer, and runs each capture again, committing it and clearing it from pending one by one.
+- Otherwise, as with an edit by hand, nothing changes: the peer is marked `conflict` in the repository's config, the automatic syncs skip it, and `/forge sync` tries again once you have merged by hand.
+
+Captures, commits and syncs run one at a time under a lock. A hook that finds the lock taken waits in short `sleep` processes, because a hook's 10-second budget counts its own code but not a `$` call in flight.
 
 ### Hit counts
 

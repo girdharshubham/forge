@@ -431,7 +431,7 @@ test('/forge help lists the subcommands, and an unknown one says so', async ($, 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
   expect(registered.map(r => r.name)).toEqual(['forge'])
-  expect(registered[0]?.argumentHint).toBe('[help|refresh|demo|init|capture|check|review|revert]')
+  expect(registered[0]?.argumentHint).toBe('[help|refresh|demo|init|capture|check|review|revert|sync]')
   const help = (await $.command.run({ command: 'forge', args: 'help' } as never)) as { text: string }
   for (const word of ['refresh', 'demo', 'init', 'capture', 'check', 'review [commit]', 'revert <commit>']) expect(help.text).toContain(`/forge ${word}`)
   const unknown = (await $.command.run({ command: 'forge', args: 'frobnicate now' } as never)) as { text: string }

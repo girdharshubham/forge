@@ -3,7 +3,7 @@
 import { atom, read, update } from 'claude-code'
 import type { CatchHandler, EngineInterface, Hook, SessionMessage } from 'claude-code'
 
-import type { ForgeKnowledgeStats, ForgeKnowledgeStatus } from '../types'
+import type { ForgeKnowledgeStats, ForgeKnowledgeStatus, ForgePeerStatus } from '../types'
 
 type Api = EngineInterface
 
@@ -50,7 +50,7 @@ export type Entry = { path: string; text: string; version?: number }
 export type Stretch = { transcriptPath: string; fromByte: number; toByte: number; reason: string; at: string }
 
 const NO_STATS: ForgeKnowledgeStats = { since: '', messages: 0, withEntries: 0, byName: 0, byModel: 0, fromTools: 0, opened: 0, openedAttached: 0 }
-const NO_STATUS: ForgeKnowledgeStatus = { hasFolder: false, entries: 0, byType: [], pending: [], lastCapture: null, activity: '', isFailed: false, stats: NO_STATS }
+const NO_STATUS: ForgeKnowledgeStatus = { hasFolder: false, entries: 0, byType: [], pending: [], lastCapture: null, activity: '', isFailed: false, stats: NO_STATS, peers: [] }
 export const knowledge = atom({ plugin: 'forge', key: 'knowledge' } as const, NO_STATUS, { shape: 'knowledge-1' })
 
 // Where the last capture ended: the newest row then, and the transcript's size then.
@@ -69,7 +69,9 @@ const entryCache = new Map<string, { version: number | undefined; text: string }
 // Entries attached since the last compaction or swap, by path and version: they are already in the context.
 const attached = new Map<string, number | undefined>()
 // Captures in this session run one at a time, so two never write the same entry at once.
-let queue: Promise<unknown> = Promise.resolve()
+let isLocked = false
+// The last commit and sync a capture left running, so /forge capture can wait for it.
+let lastBackground: Promise<unknown> = Promise.resolve()
 
 // ---------------------------------------------------------------- pure helpers
 
@@ -718,6 +720,7 @@ export async function checkKnowledge($: Api): Promise<string> {
   const lines = checkReport(await readEntries($), typeof index === 'string' ? index : '')
   const stats = (await $.store.get(await statsKey($))) as ForgeKnowledgeStats | undefined
   lines.push(...statsLines(stats ?? NO_STATS))
+  lines.push(...(await peerLines($)))
   const state = await repoState($)
   lines.push(
     state === 'own'
@@ -787,7 +790,7 @@ async function repoState($: Api): Promise<'own' | 'parent' | 'none' | 'no-git'> 
 
 // Commits everything in knowledge/ when it is its own repository. A failure is
 // logged once a session and never stops a capture.
-async function commitKnowledge($: Api, subject: string): Promise<void> {
+async function commitKnowledge($: Api, subject: string, stretch?: Stretch): Promise<void> {
   if ((await repoState($)) !== 'own') return
   const fail = (what: string, r: { stderr: string } | null) => {
     if (hasWarnedGit) return
@@ -798,13 +801,49 @@ async function commitKnowledge($: Api, subject: string): Promise<void> {
   if (!add || add.exitCode !== 0) return fail('stage the capture', add)
   const staged = await git($, ['diff', '--cached', '--quiet'])
   if (!staged || staged.exitCode === 0) return
-  const commit = await git($, ['commit', '-q', '-m', subject])
+  // A capture names the transcript stretch it came from, so a sync can run it again.
+  const trailer = stretch ? ['-m', stretchTrailer(stretch)] : []
+  const commit = await git($, ['commit', '-q', '-m', subject, ...trailer])
   if (!commit || commit.exitCode !== 0) fail('commit the capture', commit)
 }
 
 // Queues a commit behind the captures, so a compaction never waits for git.
-function queueCommit($: Api, subject: string): void {
-  queue = queue.then(() => commitKnowledge($, subject)).catch(() => undefined)
+function queueCommit($: Api, subject: string, stretch?: Stretch): void {
+  // The commit, then the new commit to the peers, under the lock but not awaited.
+  lastBackground = locked($, async () => {
+    await commitKnowledge($, subject, stretch)
+    await syncAll($, { fetch: false, isAuto: true })
+  }).catch(() => undefined)
+  // A headless run waits for it at exit; an interactive one is not held up.
+  try {
+    $.session.waitUntil(lastBackground, { label: 'forge commit and sync' })
+  } catch {
+    // Where the host has no such wait, the next capture commits this one's files.
+  }
+}
+
+// Waits a moment inside a $ call: a hook's budget counts its own code, not a
+// $ call in flight, so waiting for the lock costs no budget.
+async function pause($: Api): Promise<boolean> {
+  const r = await $.process.run(['sleep', '0.2'], { timeoutMs: 5_000 }).catch(() => null)
+  if (r) return true
+
+  return $.clock.sleep(200).then(
+    () => true,
+    () => false,
+  )
+}
+
+// Runs `work` alone: captures, commits and syncs never run beside each other.
+async function locked<T>($: Api, work: () => Promise<T>): Promise<T> {
+  // Where no wait works at all, going on unlocked beats waiting forever.
+  while (isLocked) if (!(await pause($))) break
+  isLocked = true
+  try {
+    return await work()
+  } finally {
+    isLocked = false
+  }
 }
 
 // One capture of `conversation`: a model call per piece, each change checked,
@@ -867,21 +906,21 @@ async function captureOnce($: Api, conversation: string): Promise<string[]> {
  * failure. Then, where `canAsk`, asks whether to retry or go on without it.
  * Resolves `captured`, or `pending` when the stretch is left for later.
  */
-export async function captureWithRetries($: Api, conversation: string, where: string, canAsk: boolean): Promise<{ outcome: 'captured' | 'pending'; notes: string[] }> {
+export async function captureWithRetries($: Api, conversation: string, where: string, canAsk: boolean, stretch?: Stretch): Promise<{ outcome: 'captured' | 'pending'; notes: string[] }> {
   if (conversation.trim() === '') return { outcome: 'captured', notes: [] }
+  // The capture works on the latest entries: what the peers have is merged first.
+  await locked($, () => syncAll($, { push: false, isAuto: true })).catch(() => undefined)
   for (;;) {
     for (let n = 1; n <= ATTEMPTS; n++) {
       await setActivity($, `Capturing ${where}, attempt ${n} of ${ATTEMPTS}.`)
       try {
-        const run = queue.then(() => captureOnce($, conversation))
-        queue = run.catch(() => undefined)
-        const notes = await run
+        const notes = await locked($, () => captureOnce($, conversation))
         $.ui.log(`Forge: captured knowledge ${where}. ${notes.length === 0 ? 'Nothing changed.' : notes.join('; ')}`)
         const atMs = await $.clock.now()
         await update($, knowledge, s => ({ ...s, lastCapture: { atMs, notes } }))
         await setActivity($, '')
         await refreshStatus($)
-        queueCommit($, `chore: capture knowledge ${where}`)
+        queueCommit($, `chore: capture knowledge ${where}`, stretch)
 
         return { outcome: 'captured', notes }
       } catch (err) {
@@ -965,7 +1004,7 @@ export async function capturePending($: Api): Promise<string[]> {
       unreadable.add(stretchKey(s))
       continue
     }
-    const { outcome, notes } = await captureWithRetries($, text, `from the stretch left at ${s.at}`, false)
+    const { outcome, notes } = await captureWithRetries($, text, `from the stretch left at ${s.at}`, false, s)
     if (outcome === 'captured') {
       await editPending($, all => all.filter(x => !(x.transcriptPath === s.transcriptPath && x.fromByte === s.fromByte && x.toByte === s.toByte)))
       out.push(...notes)
@@ -985,8 +1024,11 @@ export async function startKnowledge($: Api, timeZone: string): Promise<void> {
   if (!(await hasFolder($))) return
   await setMark($).catch(() => undefined)
   await refreshStatus($)
-  // Stretches an earlier session left are captured in the background.
-  void capturePending($).catch(() => undefined)
+  // What the peers have comes first, then stretches an earlier session left, both in the background.
+  void locked($, () => syncAll($, { isAuto: true }))
+    .catch(() => undefined)
+    .then(() => capturePending($))
+    .catch(() => undefined)
 }
 
 const CONTEXT_RULES =
@@ -1014,7 +1056,7 @@ export const onTurnComplete: Hook<'turn.complete'> = async ($, e, next) => {
 export const onCompact: Hook<'session.compact'> = async ($, e, next) => {
   if (e.trigger === 'precompute' || e.agentId !== undefined || !(await hasFolder($))) return next(e)
   const rows = await sinceMark($, e.messages)
-  const { outcome } = await captureWithRetries($, messagesText(rows), 'before this compaction', true)
+  const { outcome } = await captureWithRetries($, messagesText(rows), 'before this compaction', true, await liveStretch($))
   if (outcome === 'captured') await setMark($)
   else await pend($, 'compacted without a capture')
   const r = await next(e)
@@ -1038,7 +1080,7 @@ export const onCompactFailed: CatchHandler<Hook<'session.compact'>> = async ($, 
 export const onLoad: Hook<'session.load'> = async ($, e, next) => {
   if (await hasFolder($)) {
     const rows = await sinceMark($)
-    const { outcome } = await captureWithRetries($, messagesText(rows), 'before this conversation is swapped', true)
+    const { outcome } = await captureWithRetries($, messagesText(rows), 'before this conversation is swapped', true, await liveStretch($))
     if (outcome === 'captured') await setMark($)
     else await pend($, 'swapped without a capture')
   }
@@ -1071,8 +1113,11 @@ export async function captureNow($: Api): Promise<string> {
   if (!(await hasFolder($))) return 'Forge: this project has no knowledge/ folder. Run /forge init first.'
   const fromPending = await capturePending($)
   const rows = await sinceMark($)
-  const { outcome, notes } = await captureWithRetries($, messagesText(rows), 'on request', false)
+  const { outcome, notes } = await captureWithRetries($, messagesText(rows), 'on request', false, await liveStretch($))
   if (outcome === 'captured') await setMark($)
+  // Asked for by hand, the capture answers once its commit and sync are done:
+  // taking the lock once waits for them, on this hook's own $.
+  await locked($, async () => undefined)
   const lines = [...fromPending, ...notes]
   if (outcome === 'pending') return `Forge: the capture failed ${ATTEMPTS} times. Nothing in this conversation is lost; run /forge capture again.`
 
@@ -1284,8 +1329,366 @@ export async function knowledgeCommand($: Api, args: string): Promise<string | n
   if (word === 'review') return reviewKnowledge($, rest.trim())
   if (word === 'revert') return revertKnowledge($, rest.trim())
   if (word === 'capture') return captureNow($)
+  if (word === 'sync') return syncCommand($, rest.trim())
 
   return null
+}
+
+// ---------------------------------------------------------------- sync between computers
+
+// SSH that never waits on a prompt, and gives up on an unreachable host quickly.
+const SSH = 'ssh -o BatchMode=yes -o ConnectTimeout=5'
+const SIDE = 'forge/from-'
+// Files Forge writes itself: a merge conflict in them is settled by taking the peer's copy.
+const GENERATED = /^(INDEX\.md|README\.md|\.gitignore|[a-z]+\/\.gitkeep)$/
+// Commits that only regenerate files, so a replay can drop them.
+const REGENERATED = /^(chore: rebuild the knowledge index|chore: update the knowledge layout|chore: set up knowledge|chore: commit changes made by hand to generated files)/
+// A peer that failed is left alone by the automatic syncs for this long.
+const RETRY_MS = 60_000
+
+const peerStatus = new Map<string, ForgePeerStatus>()
+
+/** A peer address: `user@host:/path` over SSH, or an absolute path on this computer or a shared drive. */
+export function parsePeer(address: string, name?: string): { url: string; name: string } | { error: string } {
+  const isSafePath = (p: string) => /^\/[\w.\/-]+$/.test(p) && !p.split('/').includes('..')
+  const isName = (n: string) => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(n)
+  const nameOf = (raw: string) => raw.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/^-+/, '').slice(0, 32) || 'peer'
+  let url: string
+  let fallback: string
+  const ssh = /^([A-Za-z_][\w.-]{0,31})@([A-Za-z0-9][A-Za-z0-9.-]{0,252}):(\/.*)$/.exec(address)
+  if (ssh) {
+    const [, user = '', host = '', path = ''] = ssh
+    if (!isSafePath(path)) return { error: `${path} is not an absolute path of plain characters.` }
+    url = `ssh://${user}@${host}${path}`
+    fallback = nameOf(host.split('.')[0] ?? host)
+  } else if (address.startsWith('/')) {
+    if (!isSafePath(address)) return { error: `${address} is not an absolute path of plain characters.` }
+    url = address
+    const parts = address.replace(/\/+$/, '').split('/')
+    fallback = nameOf(parts.at(-1) === 'knowledge' ? (parts.at(-2) ?? 'peer') : (parts.at(-1) ?? 'peer'))
+  } else return { error: 'give the peer as user@host:/absolute/path/to/knowledge, or as an absolute path.' }
+  const chosen = name ?? fallback
+  if (!isName(chosen)) return { error: `${chosen} is not a usable name: use lower-case letters, digits, - and _.` }
+
+  return { url, name: chosen }
+}
+
+/** What a failed git network call means, in words you can act on. */
+export function explainGitError(stderr: string, url: string): { state: ForgePeerStatus['state']; detail: string } {
+  const host = /^ssh:\/\/([^/]+)/.exec(url)?.[1] ?? url
+  if (/Could not resolve hostname|Connection timed out|Connection refused|No route to host|Network is unreachable|Operation timed out|timed out/i.test(stderr))
+    return { state: 'unreachable', detail: `${host} is not reachable` }
+  if (/Permission denied|Host key verification failed|publickey|authentication/i.test(stderr))
+    return { state: 'refused', detail: `SSH refused the login: run ssh ${host} once to accept its host key, and set up key login` }
+  if (/does not appear to be a git repository|No such file or directory|not a git repository|repository .* not found/i.test(stderr))
+    return { state: 'error', detail: 'no knowledge repository at that path' }
+
+  return { state: 'error', detail: stderr.trim().split('\n')[0] ?? 'git failed' }
+}
+
+/** The trailer a capture commit carries: the transcript stretch it came from. */
+export function stretchTrailer(s: Stretch): string {
+  return `Forge-Stretch: ${s.fromByte}-${s.toByte} ${s.transcriptPath}`
+}
+
+/** A capture commit's stretch, read back from its trailer value. */
+export function parseStretchTrailer(value: string): Stretch | null {
+  const m = /^(\d+)-(\d+) (.+)$/.exec(value.trim())
+
+  return m ? { transcriptPath: m[3] ?? '', fromByte: Number(m[1]), toByte: Number(m[2]), reason: 'replayed after a sync', at: '' } : null
+}
+
+// The stretch a live capture covers: the transcript since the last mark.
+async function liveStretch($: Api): Promise<Stretch | undefined> {
+  const info = await $.session.info().catch(() => undefined)
+  if (!info?.transcriptPath) return undefined
+  const size = await $.fs.stat(info.transcriptPath).then(
+    st => st.size,
+    () => 0,
+  )
+
+  return { transcriptPath: info.transcriptPath, fromByte: markTranscript === info.transcriptPath ? markByte : 0, toByte: size, reason: 'capture', at: '' }
+}
+
+// git with the batch-mode SSH, for calls that reach a peer.
+async function gitPeer($: Api, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string } | null> {
+  return git($, ['-c', `core.sshCommand=${SSH}`, ...args])
+}
+
+async function gitText($: Api, args: string[]): Promise<string> {
+  const r = await git($, args)
+
+  return r && r.exitCode === 0 ? r.stdout.trim() : ''
+}
+
+// This computer's name, as its side branch on the peers carries it.
+async function myName($: Api): Promise<string> {
+  const set = await gitText($, ['config', 'forge.name'])
+  if (set !== '') return set
+  const host = await $.process.run(['hostname'], { timeoutMs: 5_000 }).catch(() => null)
+  const name = ((host?.stdout ?? '').trim().split('.')[0] ?? '').toLowerCase().replace(/[^a-z0-9-]/g, '-') || 'computer'
+  await git($, ['config', 'forge.name', name])
+
+  return name
+}
+
+async function peers($: Api): Promise<string[]> {
+  return (await gitText($, ['remote'])).split('\n').filter(n => n !== '')
+}
+
+// The branch a peer works on, learned once and kept in the repository's config.
+async function peerBranch($: Api, name: string): Promise<string | null> {
+  const kept = await gitText($, ['config', `remote.${name}.forgebranch`])
+  if (kept !== '') return kept
+  const r = await gitPeer($, ['ls-remote', '--symref', name, 'HEAD'])
+  const branch = r && r.exitCode === 0 ? /ref: refs\/heads\/(\S+)\s+HEAD/.exec(r.stdout)?.[1] : undefined
+  if (!branch) return null
+  await git($, ['config', `remote.${name}.forgebranch`, branch])
+
+  return branch
+}
+
+// Edits made by hand and not yet committed would be lost to a reset, so they get a commit first.
+async function commitHandEdits($: Api): Promise<void> {
+  const dirty = await gitText($, ['status', '--porcelain'])
+  if (dirty === '') return
+  const files = dirty.split('\n').map(l => l.slice(3).trim())
+  const isGenerated = files.every(f => GENERATED.test(f))
+  await commitKnowledge($, isGenerated ? 'chore: commit changes made by hand to generated files' : 'chore: commit changes made by hand')
+}
+
+// Takes the peer's side of a merge in the generated files, rebuilds the index and finishes it.
+async function settleGenerated($: Api, files: string[]): Promise<boolean> {
+  for (const f of files) await git($, ['checkout', '--theirs', '--', f])
+  await writeIndex($)
+  await git($, ['add', '-A'])
+  const done = await git($, ['commit', '-q', '--no-edit'])
+
+  return !!done && done.exitCode === 0
+}
+
+/**
+ * Merges `ref` into this computer's branch. A conflict only in generated files
+ * is settled; any other conflict makes Forge run its own unsynced captures
+ * again on top of the peer's version, from their transcripts. Where that is not
+ * possible (an edit by hand, a transcript gone), nothing changes and the
+ * answer is `conflict`.
+ */
+async function mergeRef($: Api, ref: string): Promise<'nothing' | 'merged' | 'replayed' | 'conflict'> {
+  const isIn = await git($, ['merge-base', '--is-ancestor', ref, 'HEAD'])
+  if (isIn?.exitCode === 0) return 'nothing'
+  await commitHandEdits($)
+  const hasBase = (await git($, ['merge-base', 'HEAD', ref]))?.exitCode === 0
+  // Two folders set up on their own share no history; their first merge allows that.
+  const m = await git($, ['merge', '-q', '--no-edit', ...(hasBase ? [] : ['--allow-unrelated-histories']), ref])
+  if (m?.exitCode === 0) {
+    await writeIndex($)
+    await commitKnowledge($, 'chore: rebuild the knowledge index after a sync')
+    return 'merged'
+  }
+  const conflicted = (await gitText($, ['diff', '--name-only', '--diff-filter=U'])).split('\n').filter(f => f !== '')
+  if (conflicted.length > 0 && conflicted.every(f => GENERATED.test(f)) && (await settleGenerated($, conflicted))) return 'merged'
+  await git($, ['merge', '--abort'])
+
+  return replayOnto($, ref)
+}
+
+// Resets to `ref` and runs this computer's unsynced captures again on top of it.
+async function replayOnto($: Api, ref: string): Promise<'replayed' | 'conflict'> {
+  const log = await gitText($, ['log', '--reverse', '--format=%H%x1f%s%x1f%(trailers:key=Forge-Stretch,valueonly,separator=%x1e)%x1d', `${ref}..HEAD`])
+  const stretches: Stretch[] = []
+  for (const row of log.split('\x1d').map(r => r.trim()).filter(r => r !== '')) {
+    const [, subject = '', trailer = ''] = row.split('\x1f')
+    if (subject.startsWith('Merge ')) continue
+    const stretch = parseStretchTrailer(trailer.split('\x1e')[0] ?? '')
+    if (stretch) {
+      const size = await $.fs.stat(stretch.transcriptPath).then(
+        st => st.size,
+        () => -1,
+      )
+      if (size < stretch.toByte) return 'conflict'
+      stretches.push(stretch)
+    } else if (!REGENERATED.test(subject)) return 'conflict'
+  }
+  // Before anything is dropped: each capture to run again is pending, so an
+  // interruption leaves it to the next session, and a ref keeps the old commits.
+  const at = new Date(await $.clock.now()).toISOString()
+  const toRun = stretches.map(st => ({ ...st, reason: 'to run again after a sync', at }))
+  await editPending($, all => [...all, ...toRun])
+  await git($, ['update-ref', `refs/forge/before-sync-${at.replace(/[^0-9]/g, '')}`, 'HEAD'])
+  const reset = await git($, ['reset', '-q', '--hard', ref])
+  if (!reset || reset.exitCode !== 0) {
+    await editPending($, all => all.filter(x => !toRun.some(t => stretchKey(t) === stretchKey(x))))
+    return 'conflict'
+  }
+  for (const st of toRun) {
+    const text = await readStretch($, st)
+    try {
+      const notes = await captureOnce($, text)
+      await commitKnowledge($, 'chore: capture knowledge again after a sync', st)
+      await editPending($, all => all.filter(x => stretchKey(x) !== stretchKey(st)))
+      $.ui.log(`Forge: ran a capture again after a sync. ${notes.length === 0 ? 'Nothing changed.' : notes.join('; ')}`)
+    } catch (err) {
+      // It stays pending: the next session, or /forge capture, runs it.
+      $.ui.log(`Forge: a capture to run again after a sync failed (${message(err)}). It is pending.`)
+    }
+  }
+  await writeIndex($)
+  await commitKnowledge($, 'chore: rebuild the knowledge index after a sync')
+
+  return 'replayed'
+}
+
+async function setPeer($: Api, status: ForgePeerStatus): Promise<void> {
+  peerStatus.set(status.name, status)
+  await update($, knowledge, s => ({ ...s, peers: [...peerStatus.values()].sort((a, b) => a.name.localeCompare(b.name)) }))
+}
+
+// One peer: fetch and merge its branch, then hand it this computer's commits on a side branch.
+async function syncPeer($: Api, name: string, how: { fetch: boolean; push: boolean; isAuto: boolean }): Promise<ForgePeerStatus> {
+  const now = await $.clock.now()
+  const url = await gitText($, ['remote', 'get-url', name])
+  const flagged = await gitText($, ['config', `remote.${name}.forgeconflict`])
+  const was = peerStatus.get(name)
+  if (how.isAuto && flagged !== '') return was ?? { name, state: 'conflict', atMs: now, detail: flagged }
+  if (how.isAuto && was && was.state !== 'synced' && now - was.atMs < RETRY_MS) return was
+  const failed = async (r: { stderr: string } | null) => {
+    const { state, detail } = explainGitError(r?.stderr ?? 'git did not run', url)
+    const status = { name, state, atMs: now, detail }
+    await setPeer($, status)
+    return status
+  }
+  if (how.fetch) {
+    const branch = await peerBranch($, name)
+    if (branch === null) return failed(await gitPeer($, ['ls-remote', name, 'HEAD']))
+    const f = await gitPeer($, ['fetch', '-q', name])
+    if (!f || f.exitCode !== 0) return failed(f)
+    const merged = await mergeRef($, `refs/remotes/${name}/${branch}`)
+    if (merged === 'conflict') {
+      const detail = `a conflict Forge cannot settle: merge ${name}/${branch} in knowledge/ by hand, then run /forge sync`
+      await git($, ['config', `remote.${name}.forgeconflict`, detail])
+      const status = { name, state: 'conflict' as const, atMs: now, detail }
+      await setPeer($, status)
+      return status
+    }
+    if (flagged !== '') await git($, ['config', '--unset', `remote.${name}.forgeconflict`])
+  }
+  if (how.push) {
+    const p = await gitPeer($, ['push', '-q', '--force', name, `HEAD:refs/heads/${SIDE}${await myName($)}`])
+    if (!p || p.exitCode !== 0) return failed(p)
+  }
+  const status = { name, state: 'synced' as const, atMs: now, detail: '' }
+  await setPeer($, status)
+
+  return status
+}
+
+/** Syncs with every peer, then merges the side branches peers pushed here. */
+async function syncAll($: Api, how: { fetch?: boolean; push?: boolean; isAuto?: boolean } = {}): Promise<ForgePeerStatus[]> {
+  if ((await repoState($)) !== 'own') return []
+  const names = await peers($)
+  const out: ForgePeerStatus[] = []
+  for (const name of names) out.push(await syncPeer($, name, { fetch: how.fetch ?? true, push: how.push ?? true, isAuto: how.isAuto ?? false }))
+  // A peer that can reach this computer, but not the other way, hands its commits over here.
+  const sides = (await gitText($, ['for-each-ref', '--format=%(refname:short)', `refs/heads/${SIDE}`])).split('\n').filter(b => b !== '')
+  for (const side of sides) {
+    if ((await mergeRef($, side)) === 'conflict') {
+      const name = side.slice(SIDE.length)
+      const detail = `a conflict Forge cannot settle with what ${name} sent: merge ${side} in knowledge/ by hand`
+      await setPeer($, { name, state: 'conflict', atMs: await $.clock.now(), detail })
+      out.push(peerStatus.get(name) as ForgePeerStatus)
+    }
+  }
+  if (names.length > 0 || sides.length > 0) await refreshStatus($)
+
+  return out
+}
+
+/** One line per peer, as /forge check, /forge sync and the pane say it. */
+export function peerLine(p: ForgePeerStatus, hhmm: string): string {
+  if (p.state === 'synced') return `${p.name}: synced at ${hhmm}.`
+  if (p.state === 'unreachable') return `${p.name}: not reachable at ${hhmm} (${p.detail}). Forge tries again at the next sync.`
+  if (p.state === 'refused') return `${p.name}: ${p.detail}.`
+  if (p.state === 'conflict') return `${p.name}: ${p.detail}.`
+
+  return `${p.name}: sync failed at ${hhmm}: ${p.detail}.`
+}
+
+async function peerLines($: Api): Promise<string[]> {
+  const names = await peers($).catch(() => [])
+  if (names.length === 0) return ['No peers. /forge sync add <user>@<host>:<path> adds one.']
+
+  return Promise.all(
+    names.map(async n => {
+      const p = peerStatus.get(n)
+      return p ? peerLine(p, await clockText($, p.atMs)) : `${n}: not synced in this session yet.`
+    }),
+  )
+}
+
+async function clockText($: Api, ms: number): Promise<string> {
+  try {
+    return new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' }).format(new Date(ms))
+  } catch {
+    return new Date(ms).toISOString().slice(11, 16)
+  }
+}
+
+// Clones a peer's knowledge/ where this project has none yet: the new computer's first step.
+async function clonePeer($: Api, url: string, name: string): Promise<string> {
+  const cwd = await $.session.cwd().catch(() => undefined)
+  if (cwd === undefined) return 'Forge: could not read the session folder.'
+  const r = await $.process.run(['git', '-c', `core.sshCommand=${SSH}`, 'clone', '-q', '--origin', name, url, ROOT], { cwd, timeoutMs: 120_000 }).catch(() => null)
+  if (!r || r.exitCode !== 0) return `Forge: could not copy knowledge/ from ${name}: ${explainGitError(r?.stderr ?? 'git did not run', url).detail}.`
+  folderCheck = { atMs: 0, isThere: false }
+  const branch = await gitText($, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  if (branch !== '') await git($, ['config', `remote.${name}.forgebranch`, branch])
+  await writeIndex($)
+  await refreshStatus($)
+  const entries = (await readEntries($)).length
+
+  return `Forge: copied knowledge/ from ${name}, with its history: ${entries} ${entries === 1 ? 'entry' : 'entries'}. Forge keeps the two in sync from now on.`
+}
+
+/** `/forge sync`, `sync add`, `sync list` and `sync remove`. */
+export async function syncCommand($: Api, args: string): Promise<string> {
+  const [word = '', ...rest] = args.split(/\s+/).filter(w => w !== '')
+  if (word === 'add') {
+    const [address = '', name] = rest
+    const peer = parsePeer(address, name)
+    if ('error' in peer) return `Forge: ${peer.error}`
+    if (!(await hasFolder($))) return clonePeer($, peer.url, peer.name)
+    const state = await repoState($)
+    if (state !== 'own') return 'Forge: knowledge/ is not its own git repository. Run /forge init first.'
+    if ((await peers($)).includes(peer.name)) return `Forge: there is already a peer named ${peer.name}. /forge sync remove ${peer.name} first, or give another name.`
+    const added = await git($, ['remote', 'add', peer.name, peer.url])
+    if (!added || added.exitCode !== 0) return `Forge: could not add ${peer.name}: ${(added?.stderr ?? 'git did not run').trim().split('\n')[0]}.`
+    const probe = await gitPeer($, ['ls-remote', '--symref', peer.name, 'HEAD'])
+    if (!probe || probe.exitCode !== 0) {
+      await git($, ['remote', 'remove', peer.name])
+      return `Forge: did not add ${peer.name}: ${explainGitError(probe?.stderr ?? 'git did not run', peer.url).detail}.`
+    }
+    const [status] = await locked($, () => syncAll($, {})).then(all => all.filter(s => s.name === peer.name))
+
+    return `Forge: added ${peer.name}.\n${status ? peerLine(status, await clockText($, status.atMs)) : ''}`.trimEnd()
+  }
+  if (word === 'remove') {
+    const name = rest[0] ?? ''
+    if (!(await peers($)).includes(name)) return `Forge: there is no peer named ${name}.`
+    await git($, ['remote', 'remove', name])
+    peerStatus.delete(name)
+    await update($, knowledge, s => ({ ...s, peers: s.peers.filter(p => p.name !== name) }))
+
+    return `Forge: removed ${name}. Its copy of knowledge/ stays as it is.`
+  }
+  if (word === 'list') return `Forge: ${(await peerLines($)).join('\n')}`
+  if (word !== '') return 'Forge: use /forge sync, /forge sync add <user>@<host>:<path> [name], /forge sync list or /forge sync remove <name>.'
+  if ((await repoState($)) !== 'own') return 'Forge: knowledge/ is not its own git repository. Run /forge init first.'
+  if ((await peers($)).length === 0) return 'Forge: no peers yet. /forge sync add <user>@<host>:<path> adds one.'
+  const all = await locked($, () => syncAll($, {}))
+  const lines = await Promise.all(all.map(async p => peerLine(p, await clockText($, p.atMs))))
+
+  return `Forge: ${lines.join('\n')}`
 }
 
 /** The pane's status, read while drawing. */

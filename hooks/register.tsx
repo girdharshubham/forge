@@ -15,6 +15,7 @@ import {
   onPromptSubmit,
   onToolCall,
   onTurnComplete,
+  peerLine,
   readKnowledge,
   startKnowledge,
   statsLines,
@@ -1046,6 +1047,12 @@ const HELP = [
   '  /forge check            check knowledge/ and show how often entries reached the conversation',
   '  /forge review [commit]  list the captures since your last review, or show one',
   '  /forge revert <commit>  undo a capture',
+  '  /forge sync             sync knowledge/ with your other computers now',
+  '  /forge sync add <user>@<host>:<path> [name]',
+  '                          add a computer to sync with; on a new computer, copy its knowledge/',
+  '  /forge sync list        each computer and how its last sync went',
+  '  /forge sync remove <name>',
+  '                          stop syncing with a computer',
 ].join('\n')
 
 // /forge demo: sample data on, or back to your own.
@@ -1100,7 +1107,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'forge',
       description: 'Open the Forge status board; /forge help lists the subcommands',
-      argumentHint: '[help|refresh|demo|init|capture|check|review|revert]',
+      argumentHint: '[help|refresh|demo|init|capture|check|review|revert|sync]',
     })
     $.clock.every(EVERY_MS, () => void refresh($))
     $.clock.every(SUBAGENTS_MS, () => {
@@ -1400,6 +1407,11 @@ export const register: Register = (on, options) => {
                   {fit(`  ${line}`, room)}
                 </Text>
               ))}
+            {known.peers.map(p => (
+              <Text color={p.state === 'synced' ? FAINT : p.state === 'unreachable' ? AMBER : RED} wrap="truncate-end">
+                {fit(`  ${peerLine(p, hhmm(p.atMs))}`, room)}
+              </Text>
+            ))}
             {known.activity !== '' && (
               <Text color={known.isFailed ? RED : GREEN} wrap="truncate-end">
                 {fit(`  ${known.activity}`, room)}

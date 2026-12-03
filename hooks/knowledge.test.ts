@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { capIndex, checkReport, chunks, ENTRIES_CHARS, entryProblem, groundChange, INDEX_CHARS, isEntryPath, nameMatches, parseReply, parseSelect, pickEntries, renderIndex, transcriptText, trustOf } from './knowledge'
+import { capIndex, checkReport, chunks, ENTRIES_CHARS, entryProblem, explainGitError, groundChange, INDEX_CHARS, isEntryPath, nameMatches, parsePeer, parseReply, parseSelect, parseStretchTrailer, pickEntries, renderIndex, stretchTrailer, transcriptText, trustOf } from './knowledge'
 
 const DAY = '2026-10-23'
 const NOW = Date.parse(`${DAY}T12:00:00Z`)
@@ -835,4 +835,32 @@ test('/forge revert undoes a capture and rebuilds the index, and a failed revert
   const failed = (await $.command.run({ command: 'forge', args: 'revert 1a2b3c4' } as never)) as { text: string }
   expect(failed.text).toContain('could not revert 1a2b3c4')
   expect(repo.calls).toContain('revert --abort')
+})
+
+// ---------------------------------------------------------------- 0.7.0: sync between computers
+
+test('a peer address is user@host:/path or an absolute path, and nothing else gets through', () => {
+  expect(parsePeer('alex@laptop.local:/home/alex/work/knowledge')).toEqual({ url: 'ssh://alex@laptop.local/home/alex/work/knowledge', name: 'laptop' })
+  expect(parsePeer('alex@laptop.local:/home/alex/work/knowledge', 'lap')).toEqual({ url: 'ssh://alex@laptop.local/home/alex/work/knowledge', name: 'lap' })
+  expect(parsePeer('/mnt/share/desk/knowledge')).toEqual({ url: '/mnt/share/desk/knowledge', name: 'desk' })
+  for (const bad of ['-oProxyCommand=touch@x:/tmp', 'alex@-host:/p', 'alex@host:relative/path', 'alex@host:/a/../b', 'alex@host:/a b', 'relative/path', 'alex@host:/p;rm']) {
+    expect('error' in parsePeer(bad)).toBe(true)
+  }
+  expect('error' in parsePeer('/mnt/k', 'Bad Name')).toBe(true)
+})
+
+test('a failed sync says what to do', () => {
+  const url = 'ssh://alex@laptop.local/home/alex/work/knowledge'
+  expect(explainGitError('ssh: Could not resolve hostname laptop.local: Name or service not known', url)).toEqual({ state: 'unreachable', detail: 'alex@laptop.local is not reachable' })
+  expect(explainGitError('Host key verification failed.', url).state).toBe('refused')
+  expect(explainGitError('alex@laptop.local: Permission denied (publickey).', url).detail).toContain('run ssh alex@laptop.local once')
+  expect(explainGitError("fatal: '/home/alex/work/knowledge' does not appear to be a git repository", url).detail).toBe('no knowledge repository at that path')
+})
+
+test('a capture commit names its transcript stretch, and reads back', () => {
+  const s = { transcriptPath: '/home/alex/.claude/projects/my work/s1.jsonl', fromByte: 1200, toByte: 98_000, reason: 'capture', at: '' }
+  const t = stretchTrailer(s)
+  expect(t).toBe('Forge-Stretch: 1200-98000 /home/alex/.claude/projects/my work/s1.jsonl')
+  expect(parseStretchTrailer(t.slice('Forge-Stretch: '.length))).toEqual({ ...s, reason: 'replayed after a sync' })
+  expect(parseStretchTrailer('not a stretch')).toBe(null)
 })

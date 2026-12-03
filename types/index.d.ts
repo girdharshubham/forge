@@ -41,6 +41,18 @@ export type ForgeKnowledgeStatus = {
   activity: string
   isFailed: boolean
   stats: ForgeKnowledgeStats
+  peers: ForgePeerStatus[]
+}
+
+/**
+ * How the last sync with one peer went: synced, not reachable, refused by SSH,
+ * a conflict Forge cannot settle, or another failure, with when and why.
+ */
+export type ForgePeerStatus = {
+  name: string
+  state: 'synced' | 'unreachable' | 'refused' | 'conflict' | 'error'
+  atMs: number
+  detail: string
 }
 
 /**
